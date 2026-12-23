@@ -42,7 +42,8 @@ import { useTRPC } from '@/trpc/react';
 
 type LeaveType = RouterOutputs['settings']['leaveTypes'][number];
 type Holiday = RouterOutputs['settings']['holidays'][number];
-type Tab = 'rules' | 'leave' | 'holidays';
+type Tab = 'rules' | 'leave' | 'holidays' | 'payroll';
+type PayrollSettings = RouterOutputs['payroll']['settings'];
 
 /** Rules, leave types and holidays feed attendance and leave maths: refresh those too. */
 function useRefresh() {
@@ -677,10 +678,269 @@ function Holidays() {
 
 /* ---------------------------------------------------------------------------------------------- */
 
+function PayrollForm({ initial }: { initial: PayrollSettings }) {
+   const trpc = useTRPC();
+   const queryClient = useQueryClient();
+   const blank = {
+      ...initial,
+      latesPerDay: String(initial.latesPerDay),
+      pfPercent: String(initial.pfPercent),
+      loanMaxMultiple: String(initial.loanMaxMultiple),
+      loanMaxInstallments: String(initial.loanMaxInstallments),
+      advanceMaxPercent: String(initial.advanceMaxPercent),
+      loanInterestPercent: String(initial.loanInterestPercent),
+   };
+   const [form, setForm] = useState(blank);
+   const set = (patch: Partial<typeof form>) => setForm((f) => ({ ...f, ...patch }));
+   const save = useMutation(
+      trpc.payroll.updateSettings.mutationOptions({
+         onSuccess: () => {
+            toast.success('Payroll rules saved');
+            void queryClient.invalidateQueries({ queryKey: trpc.payroll.pathKey() });
+         },
+         onError: (e) => toast.error(e.message),
+      }),
+   );
+   const lates = Number(form.latesPerDay);
+   const pf = Number(form.pfPercent);
+   const loanMultiple = Number(form.loanMaxMultiple);
+   const loanInstallments = Number(form.loanMaxInstallments);
+   const advancePercent = Number(form.advanceMaxPercent);
+   const interest = Number(form.loanInterestPercent);
+   const problems = [
+      (!Number.isInteger(lates) || lates < 0 || lates > 31) &&
+         'Late arrivals must be a whole number from 0 to 31.',
+      (!Number.isFinite(pf) || pf < 0 || pf > 50) && 'Provident fund must be 0–50%.',
+      (form.loanMaxMultiple === '' ||
+         !Number.isFinite(loanMultiple) ||
+         loanMultiple < 0 ||
+         loanMultiple > 24) &&
+         'Largest loan must be 0–24 × monthly gross.',
+      (!Number.isInteger(loanInstallments) || loanInstallments < 1 || loanInstallments > 60) &&
+         'Instalments must be a whole number from 1 to 60.',
+      (form.advanceMaxPercent === '' ||
+         !Number.isInteger(advancePercent) ||
+         advancePercent < 0 ||
+         advancePercent > 100) &&
+         'Largest advance must be a whole number from 0 to 100%.',
+      (form.loanInterestPercent === '' || !Number.isFinite(interest) || interest < 0 || interest > 50) &&
+         'Loan interest must be 0–50% a year.',
+   ].filter((p): p is string => typeof p === 'string');
+   const dirty =
+      lates !== initial.latesPerDay ||
+      pf !== initial.pfPercent ||
+      form.deductAbsence !== initial.deductAbsence ||
+      form.dayBasis !== initial.dayBasis ||
+      loanMultiple !== initial.loanMaxMultiple ||
+      loanInstallments !== initial.loanMaxInstallments ||
+      advancePercent !== initial.advanceMaxPercent ||
+      interest !== initial.loanInterestPercent;
+   const BASES = [
+      { value: 'calendar', title: 'Calendar days', hint: 'Gross ÷ days in the month' },
+      { value: 'working', title: 'Working days', hint: 'Gross ÷ the month’s working days' },
+   ] as const;
+
+   return (
+      <Card className='gap-6 rounded-2xl p-6 shadow-soft ring-border'>
+         <div className='grid gap-6 md:grid-cols-2'>
+            <div className='flex flex-col gap-2'>
+               <Label htmlFor='lates-per-day'>Deduct one day for every N late arrivals</Label>
+               <Input
+                  id='lates-per-day'
+                  type='number'
+                  min={0}
+                  max={31}
+                  value={form.latesPerDay}
+                  onChange={(e) => set({ latesPerDay: e.target.value })}
+               />
+               <p className='text-xs text-muted-foreground'>
+                  {lates > 0
+                     ? `Every ${lates} late arrivals in a month cost one day’s pay.`
+                     : '0 = late arrivals are never deducted.'}
+               </p>
+            </div>
+            <div className='flex flex-col gap-2'>
+               <Label htmlFor='pf-percent'>Provident fund (% of basic)</Label>
+               <Input
+                  id='pf-percent'
+                  type='number'
+                  min={0}
+                  max={50}
+                  step={0.5}
+                  value={form.pfPercent}
+                  onChange={(e) => set({ pfPercent: e.target.value })}
+               />
+               <p className='text-xs text-muted-foreground'>0 = no provident fund deduction.</p>
+            </div>
+         </div>
+
+         <div className='flex items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-sm font-medium'>
+            <span>
+               <Label htmlFor='deduct-absence'>Deduct unauthorised absences</Label>
+               <span className='block text-xs font-normal text-muted-foreground'>
+                  One day’s pay for each working day missed without approved leave.
+               </span>
+            </span>
+            <Switch
+               id='deduct-absence'
+               checked={form.deductAbsence}
+               onCheckedChange={(v) => set({ deductAbsence: v })}
+            />
+         </div>
+
+         <fieldset className='flex flex-col gap-2'>
+            <legend className='mb-2 text-sm font-medium'>One day’s pay</legend>
+            <div className='grid gap-2 sm:grid-cols-2'>
+               {BASES.map((b) => (
+                  <button
+                     key={b.value}
+                     type='button'
+                     aria-pressed={form.dayBasis === b.value}
+                     onClick={() => set({ dayBasis: b.value })}
+                     className={cn(
+                        'rounded-xl border px-4 py-3 text-left transition-colors',
+                        form.dayBasis === b.value
+                           ? 'border-primary bg-primary/8 ring-1 ring-primary'
+                           : 'bg-card hover:bg-muted',
+                     )}
+                  >
+                     <span className='block text-sm font-semibold'>{b.title}</span>
+                     <span className='block text-xs text-muted-foreground'>{b.hint}</span>
+                  </button>
+               ))}
+            </div>
+            <p className='text-xs text-muted-foreground'>
+               Used for unpaid leave, absences and late-arrival deductions.
+            </p>
+         </fieldset>
+
+         <fieldset className='flex flex-col gap-3'>
+            <legend className='mb-2 text-sm font-medium'>Loans and advances</legend>
+            <div className='grid gap-6 md:grid-cols-2'>
+               <div className='flex flex-col gap-2'>
+                  <Label htmlFor='loan-multiple'>Largest loan (× monthly gross)</Label>
+                  <Input
+                     id='loan-multiple'
+                     type='number'
+                     min={0}
+                     max={24}
+                     step={0.5}
+                     value={form.loanMaxMultiple}
+                     onChange={(e) => set({ loanMaxMultiple: e.target.value })}
+                  />
+                  <p className='text-xs text-muted-foreground'>
+                     {loanMultiple > 0
+                        ? `Employees can borrow up to ${loanMultiple}× their monthly gross.`
+                        : '0 turns salary loans off.'}
+                  </p>
+               </div>
+               <div className='flex flex-col gap-2'>
+                  <Label htmlFor='loan-installments'>Most monthly instalments</Label>
+                  <Input
+                     id='loan-installments'
+                     type='number'
+                     min={1}
+                     max={60}
+                     value={form.loanMaxInstallments}
+                     onChange={(e) => set({ loanMaxInstallments: e.target.value })}
+                  />
+                  <p className='text-xs text-muted-foreground'>
+                     Repaid from payroll; one instalment is at most half the gross pay.
+                  </p>
+               </div>
+               <div className='flex flex-col gap-2'>
+                  <Label htmlFor='advance-percent-max'>Largest salary advance (% of monthly gross)</Label>
+                  <Input
+                     id='advance-percent-max'
+                     type='number'
+                     min={0}
+                     max={100}
+                     value={form.advanceMaxPercent}
+                     onChange={(e) => set({ advanceMaxPercent: e.target.value })}
+                  />
+                  <p className='text-xs text-muted-foreground'>
+                     {advancePercent > 0
+                        ? `Up to ${advancePercent}% of a month’s salary early, deducted in full from that month’s pay.`
+                        : '0 turns salary advances off.'}
+                  </p>
+               </div>
+               <div className='flex flex-col gap-2'>
+                  <Label htmlFor='loan-interest'>Yearly interest on loans (%)</Label>
+                  <Input
+                     id='loan-interest'
+                     type='number'
+                     min={0}
+                     max={50}
+                     step={0.5}
+                     value={form.loanInterestPercent}
+                     onChange={(e) => set({ loanInterestPercent: e.target.value })}
+                  />
+                  <p className='text-xs text-muted-foreground'>
+                     {interest > 0
+                        ? `Flat ${interest}% a year on the amount borrowed, spread over the instalments. Applies to new loans only.`
+                        : '0 = interest-free. Applies to new loans only; advances never carry interest.'}
+                  </p>
+               </div>
+            </div>
+         </fieldset>
+
+         <p className='rounded-xl bg-muted/60 px-4 py-3 text-sm text-muted-foreground'>
+            Changes apply to drafts when they’re recalculated; finalized payrolls don’t change.
+         </p>
+
+         {problems.length > 0 && (
+            <ul className='rounded-xl bg-destructive/10 px-4 py-3 text-sm text-destructive'>
+               {problems.map((p) => (
+                  <li key={p}>{p}</li>
+               ))}
+            </ul>
+         )}
+
+         <div className='flex gap-2'>
+            <Button
+               className='rounded-full'
+               disabled={!dirty || problems.length > 0 || save.isPending}
+               onClick={() =>
+                  save.mutate({
+                     latesPerDay: lates,
+                     deductAbsence: form.deductAbsence,
+                     pfPercent: pf,
+                     dayBasis: form.dayBasis,
+                     loanMaxMultiple: loanMultiple,
+                     loanMaxInstallments: loanInstallments,
+                     advanceMaxPercent: advancePercent,
+                     loanInterestPercent: interest,
+                  })
+               }
+            >
+               {save.isPending && <Loader2 className='animate-spin' />}
+               Save payroll rules
+            </Button>
+            {dirty && (
+               <Button variant='ghost' className='rounded-full' onClick={() => setForm(blank)}>
+                  Discard changes
+               </Button>
+            )}
+         </div>
+      </Card>
+   );
+}
+
+function PayrollRules() {
+   const trpc = useTRPC();
+   const { data, dataUpdatedAt } = useQuery(trpc.payroll.settings.queryOptions());
+   if (!data) return <Skeleton className='h-96 rounded-2xl' />;
+   // Re-mount after a save so the form starts from what the server stored.
+   return <PayrollForm key={dataUpdatedAt} initial={data} />;
+}
+
+/* ---------------------------------------------------------------------------------------------- */
+
 export function SettingsView() {
    const [params, setParams] = useUrlState();
    const requested = params.get('tab');
-   const tab: Tab = requested === 'leave' || requested === 'holidays' ? requested : 'rules';
+   const tab: Tab =
+      requested === 'leave' || requested === 'holidays' || requested === 'payroll' ? requested : 'rules';
    return (
       <div className='flex flex-col gap-6'>
          <div>
@@ -696,11 +956,13 @@ export function SettingsView() {
                <TabsTrigger value='rules'>Work rules</TabsTrigger>
                <TabsTrigger value='leave'>Leave types</TabsTrigger>
                <TabsTrigger value='holidays'>Holidays</TabsTrigger>
+               <TabsTrigger value='payroll'>Payroll</TabsTrigger>
             </TabsList>
          </Tabs>
          {tab === 'rules' && <WorkRules />}
          {tab === 'leave' && <LeaveTypes />}
          {tab === 'holidays' && <Holidays />}
+         {tab === 'payroll' && <PayrollRules />}
       </div>
    );
 }

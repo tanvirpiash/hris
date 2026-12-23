@@ -3,6 +3,7 @@ import {
    date,
    index,
    integer,
+   jsonb,
    pgEnum,
    pgTable,
    real,
@@ -332,6 +333,23 @@ export const orgSetting = pgTable('org_setting', {
    /** Hours worked that make a full day. */
    fullDayHours: real().notNull(),
    timezone: text().notNull().default('Asia/Dhaka'),
+   // Payroll rules
+   /** Every N late arrivals cost one day's pay; 0 = lates are never deducted. */
+   payrollLatesPerDay: smallint().notNull().default(0),
+   /** Deduct a day's pay for each unauthorised absence. */
+   payrollDeductAbsence: boolean().notNull().default(true),
+   /** Employee provident fund contribution, % of basic; 0 = no provident fund. */
+   payrollPfPercent: real().notNull().default(0),
+   /** One day's pay = gross ÷ calendar days in the month, or ÷ the month's working days. */
+   payrollDayBasis: text().$type<'calendar' | 'working'>().notNull().default('calendar'),
+   /** Largest salary loan, as a multiple of monthly gross; 0 = loans are turned off. */
+   loanMaxMultiple: real().notNull().default(3),
+   /** Most monthly instalments a loan can be repaid in. */
+   loanMaxInstallments: smallint().notNull().default(12),
+   /** Largest salary advance, % of monthly gross; 0 = advances are turned off. */
+   advanceMaxPercent: smallint().notNull().default(50),
+   /** Yearly interest on salary loans, %, charged flat on the principal; 0 = interest-free. */
+   loanInterestPercent: real().notNull().default(0),
    ...timestamps,
 });
 
@@ -474,3 +492,158 @@ export const userPreference = pgTable('user_preference', {
    emailNotifications: boolean().notNull().default(false),
    ...timestamps,
 });
+
+// ---------------------------------------------------------------------------------------------
+// Payroll
+// ---------------------------------------------------------------------------------------------
+
+/** Monthly salary in BDT, by component. A new row from `effectiveFrom` keeps the history. */
+export const salaryStructure = pgTable(
+   'salary_structure',
+   {
+      id: serial().primaryKey(),
+      employeeId: owner(),
+      effectiveFrom: date({ mode: 'string' }).notNull(),
+      basic: integer().notNull(),
+      houseRent: integer().notNull().default(0),
+      medical: integer().notNull().default(0),
+      conveyance: integer().notNull().default(0),
+      otherAllowance: integer().notNull().default(0),
+      /** Income tax withheld every month (TDS), a fixed amount. */
+      monthlyTax: integer().notNull().default(0),
+      note: text(),
+      ...timestamps,
+   },
+   (t) => [uniqueIndex('salary_employee_from_idx').on(t.employeeId, t.effectiveFrom)],
+);
+
+export const payrollStatusEnum = pgEnum('payroll_status', ['draft', 'finalized']);
+
+/** One payroll per month: a draft HR can recalculate and adjust, then finalized (locked). */
+export const payrollRun = pgTable(
+   'payroll_run',
+   {
+      id: serial().primaryKey(),
+      /** "YYYY-MM" */
+      month: text().notNull(),
+      status: payrollStatusEnum().notNull().default('draft'),
+      finalizedAt: timestamp({ withTimezone: true }),
+      finalizedById: integer().references(() => employee.id, { onDelete: 'set null' }),
+      ...timestamps,
+   },
+   (t) => [uniqueIndex('payroll_run_month_idx').on(t.month)],
+);
+
+export type PayLine = {
+   label: string;
+   amount: number;
+   detail?: string;
+   /** Set on a "Loan repayment" deduction: finalizing records it against this loan. */
+   loanId?: number;
+};
+
+/**
+ * One employee's pay for a run. Names, days and amounts are copied in when it's calculated, so a
+ * finalized payslip never changes even if the salary or the employee record does later.
+ */
+export const payslip = pgTable(
+   'payslip',
+   {
+      id: serial().primaryKey(),
+      runId: integer()
+         .notNull()
+         .references(() => payrollRun.id, { onDelete: 'cascade' }),
+      employeeId: owner(),
+      employeeCode: text().notNull(),
+      name: text().notNull(),
+      designation: text().notNull(),
+      department: departmentEnum().notNull(),
+      /** Calendar days in the month, and the days the person was employed in it. */
+      calendarDays: smallint().notNull(),
+      employedDays: smallint().notNull(),
+      workingDays: smallint().notNull(),
+      presentDays: smallint().notNull(),
+      unpaidLeaveDays: real().notNull(),
+      absentDays: smallint().notNull(),
+      lateCount: smallint().notNull(),
+      /** Pay for one day (BDT, rounded) used for the day-based deductions. */
+      dayRate: integer().notNull(),
+      earnings: jsonb().$type<PayLine[]>().notNull(),
+      deductions: jsonb().$type<PayLine[]>().notNull(),
+      /** HR's manual adjustments on the draft. */
+      bonus: integer().notNull().default(0),
+      otherDeduction: integer().notNull().default(0),
+      adjustmentNote: text(),
+      gross: integer().notNull(),
+      totalDeductions: integer().notNull(),
+      net: integer().notNull(),
+      ...timestamps,
+   },
+   (t) => [
+      uniqueIndex('payslip_run_employee_idx').on(t.runId, t.employeeId),
+      index('payslip_employee_idx').on(t.employeeId),
+   ],
+);
+
+export const loanStatusEnum = pgEnum('loan_status', ['pending', 'active', 'rejected', 'cancelled', 'repaid']);
+
+/**
+ * A salary loan: requested by the employee, approved by HR, repaid in monthly instalments taken
+ * from payroll (plus any manual repayments HR records).
+ */
+export const loan = pgTable(
+   'loan',
+   {
+      id: serial().primaryKey(),
+      employeeId: owner(),
+      /** A loan repaid over months, or an advance on one month's salary (recovered in one go). */
+      kind: text().$type<'loan' | 'advance'>().notNull().default('loan'),
+      /** Advances: the share of monthly gross asked for. */
+      percent: smallint(),
+      /** Principal, BDT. */
+      amount: integer().notNull(),
+      /** Yearly rate (%) agreed when it was requested, and the flat interest it adds (BDT). */
+      interestRate: real().notNull().default(0),
+      interest: integer().notNull().default(0),
+      /** Total instalments, including ones already paid (changes when HR changes the plan). */
+      installments: smallint().notNull(),
+      /** Deducted each month; the last instalment takes whatever is left. */
+      installmentAmount: integer().notNull(),
+      reason: text().notNull(),
+      status: loanStatusEnum().notNull().default('pending'),
+      /** First payroll month that deducts an instalment ("YYYY-MM"), set on approval. */
+      startMonth: text(),
+      decidedById: integer().references(() => employee.id, { onDelete: 'set null' }),
+      decidedAt: timestamp({ withTimezone: true }),
+      decisionNote: text(),
+      repaidAt: timestamp({ withTimezone: true }),
+      /** Last time HR changed the repayment plan, and why. */
+      rescheduledAt: timestamp({ withTimezone: true }),
+      rescheduleNote: text(),
+      ...timestamps,
+   },
+   (t) => [
+      index('loan_employee_status_idx').on(t.employeeId, t.status),
+      index('loan_status_idx').on(t.status),
+   ],
+);
+
+/** Money paid back on a loan: from a finalized payroll, or recorded by hand (e.g. cash). */
+export const loanRepayment = pgTable(
+   'loan_repayment',
+   {
+      id: serial().primaryKey(),
+      loanId: integer()
+         .notNull()
+         .references(() => loan.id, { onDelete: 'cascade' }),
+      amount: integer().notNull(),
+      source: text().$type<'payroll' | 'manual'>().notNull(),
+      /** Payroll month it was deducted in (payroll repayments). */
+      month: text(),
+      payslipId: integer().references(() => payslip.id, { onDelete: 'set null' }),
+      note: text(),
+      recordedById: integer().references(() => employee.id, { onDelete: 'set null' }),
+      createdAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
+   },
+   (t) => [index('loan_repayment_loan_idx').on(t.loanId)],
+);

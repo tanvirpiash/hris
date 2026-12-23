@@ -18,7 +18,11 @@ export type NotificationKind =
    | 'leave_decided'
    | 'correction_requested'
    | 'correction_decided'
-   | 'missed_checkout';
+   | 'missed_checkout'
+   | 'payslip_ready'
+   | 'loan_requested'
+   | 'loan_decided'
+   | 'loan_repaid';
 
 type Notice = {
    kind: NotificationKind;

@@ -7,6 +7,7 @@ import {
    Network,
    UserRound,
    Users,
+   Wallet,
 } from 'lucide-react';
 
 export type NavItem = {
@@ -24,6 +25,7 @@ export const NAV_ITEMS: readonly NavItem[] = [
    { href: '/profile', label: 'My profile', icon: UserRound },
    { href: '/attendance', label: 'Attendance', icon: CalendarCheck },
    { href: '/leave', label: 'Leave', icon: CalendarDays },
+   { href: '/payroll', label: 'Payroll', icon: Wallet },
    { href: '/org-chart', label: 'Org chart', icon: Network },
    { href: '/employees', label: 'Directory', icon: Users, hrOnly: true },
    { href: '/reports', label: 'Reports', icon: BarChart3, hrOnly: true },

@@ -10,6 +10,8 @@ import {
    Clock,
    type LucideIcon,
    MailCheck,
+   HandCoins,
+   Wallet,
 } from 'lucide-react';
 import { useRouter } from 'next/navigation';
 import { useState } from 'react';
@@ -26,6 +28,10 @@ const ICON: Record<string, LucideIcon> = {
    correction_requested: CalendarCheck,
    correction_decided: CalendarCheck,
    missed_checkout: Clock,
+   payslip_ready: Wallet,
+   loan_requested: HandCoins,
+   loan_decided: HandCoins,
+   loan_repaid: HandCoins,
 };
 
 /** Header bell: unread badge, latest notices, mark read, email opt-in. Polls every minute. */

@@ -12,7 +12,7 @@ import {
    localDate,
    zonedInstant,
 } from '../../lib/calendar';
-import { inArray } from 'drizzle-orm';
+import { eq, inArray } from 'drizzle-orm';
 import type { Db } from '../db';
 import {
    attendance,
@@ -21,8 +21,11 @@ import {
    holiday,
    leaveRequest,
    leaveType,
+   loan,
+   loanRepayment,
    notification,
    orgSetting,
+   salaryStructure,
 } from '../db/schema';
 import { DEFAULT_RULES, plannedDay } from '../workforce/plan';
 
@@ -135,6 +138,16 @@ function createRandom(seed: number) {
    };
 }
 
+/** Monthly gross (BDT) split the usual way: 60% basic, 30% house rent, 5% medical, rest conveyance. */
+const split = (gross: number) => {
+   const basic = Math.round((gross * 0.6) / 100) * 100;
+   const houseRent = Math.round((gross * 0.3) / 100) * 100;
+   const medical = Math.round((gross * 0.05) / 100) * 100;
+   return { basic, houseRent, medical, conveyance: gross - basic - houseRent - medical };
+};
+/** Rough monthly TDS for the demo: 10% of what's above 50,000. */
+const taxOn = (gross: number) => Math.max(0, Math.round(((gross - 50_000) * 0.1) / 100) * 100);
+
 export async function seedWorkforce(
    db: Db,
    demoAccounts: { hrEmployeeId: number; staffEmployeeId: number },
@@ -149,6 +162,8 @@ export async function seedWorkforce(
       .insert(orgSetting)
       .values({ id: 1, ...rules })
       .onConflictDoNothing();
+   // The demo company charges 5% a year on salary loans (the default for a new company is 0%).
+   await db.update(orgSetting).set({ loanInterestPercent: 5 }).where(eq(orgSetting.id, 1));
    const types = await db.insert(leaveType).values(LEAVE_TYPES).returning();
    const typeId = Object.fromEntries(types.map((t) => [t.code, t.id])) as Record<string, number>;
 
@@ -164,6 +179,7 @@ export async function seedWorkforce(
          joiningDate: employee.joiningDate,
          managerId: employee.managerId,
          status: employee.status,
+         designation: employee.designation,
       })
       .from(employee);
 
@@ -347,10 +363,205 @@ export async function seedWorkforce(
       }
    }
 
+   // --- Salaries (BDT/month): 60% basic, 30% house rent, 5% medical, 5% conveyance. People who
+   // joined before this year started 12% lower and got a raise on 1 January.
+   const salaries: (typeof salaryStructure.$inferInsert)[] = [];
+   for (const p of people) {
+      if (p.status === 'resigned') continue;
+      const title = p.designation.toLowerCase();
+      const gross = title.includes('chief')
+         ? 450_000
+         : /head|manager|lead/.test(title)
+           ? r.int(15, 25) * 10_000
+           : title.includes('intern')
+             ? r.int(15, 20) * 1_000
+             : r.int(35, 120) * 1_000;
+      if (p.joiningDate < yearStart) {
+         const before = Math.round((gross * 0.88) / 1000) * 1000;
+         salaries.push({
+            employeeId: p.id,
+            effectiveFrom: p.joiningDate,
+            ...split(before),
+            monthlyTax: taxOn(before),
+         });
+         salaries.push({
+            employeeId: p.id,
+            effectiveFrom: yearStart,
+            ...split(gross),
+            monthlyTax: taxOn(gross),
+            note: 'Annual increment',
+         });
+      } else {
+         salaries.push({
+            employeeId: p.id,
+            effectiveFrom: p.joiningDate,
+            ...split(gross),
+            monthlyTax: taxOn(gross),
+         });
+      }
+   }
+   if (salaries.length) await db.insert(salaryStructure).values(salaries);
+
+   // --- Salary loans: the demo employee repays one through payroll from last month; someone has a
+   // request waiting for HR; someone else repaid one earlier this year.
+   const lastMonth = addDays(`${today.slice(0, 7)}-01`, -1).slice(0, 7);
+   const grossById = new Map<number, number>();
+   for (const sal of salaries) {
+      grossById.set(
+         sal.employeeId!,
+         (sal.basic ?? 0) + (sal.houseRent ?? 0) + (sal.medical ?? 0) + (sal.conveyance ?? 0),
+      );
+   }
+   let loans = 0;
+   if (staff) {
+      await db.insert(loan).values({
+         employeeId: staff.id,
+         amount: 60_000,
+         interestRate: 5,
+         interest: 1_500,
+         installments: 6,
+         installmentAmount: 10_250,
+         reason: 'Deposit for a new flat',
+         status: 'active',
+         startMonth: lastMonth,
+         decidedById: demoAccounts.hrEmployeeId,
+         decidedAt: new Date(`${lastMonth}-03T05:00:00Z`),
+         decisionNote: 'Approved. Repaid from your salary over six months, 5% a year interest.',
+         createdAt: new Date(`${lastMonth}-01T05:00:00Z`),
+      });
+      loans++;
+   }
+   const others = people.filter(
+      (p) =>
+         p.status === 'active' &&
+         p.id !== demoAccounts.hrEmployeeId &&
+         p.id !== demoAccounts.staffEmployeeId &&
+         (grossById.get(p.id) ?? 0) >= 40_000,
+   );
+   const asker = others[3];
+   if (asker) {
+      await db.insert(loan).values({
+         employeeId: asker.id,
+         amount: 40_000,
+         interestRate: 5,
+         interest: 667,
+         installments: 4,
+         installmentAmount: 10_167,
+         reason: 'Medical treatment for my father',
+         createdAt: new Date(now.getTime() - 26 * 3_600_000),
+      });
+      loans++;
+      const [who] = await db
+         .select({ first: employee.firstName, last: employee.lastName })
+         .from(employee)
+         .where(eq(employee.id, asker.id));
+      if (hr?.userId && who) {
+         await db.insert(notification).values({
+            userId: hr.userId,
+            kind: 'loan_requested',
+            title: `${who.first} ${who.last} asked for a salary loan`,
+            body: 'BDT 40,000 over 4 months (+ BDT 667 interest at 5% a year). “Medical treatment for my father”',
+            href: '/payroll?tab=loans',
+            createdAt: new Date(now.getTime() - 26 * 3_600_000),
+         });
+      }
+   }
+   const settled = others[7];
+   if (settled) {
+      const start = `${year}-02`;
+      const [row] = await db
+         .insert(loan)
+         .values({
+            employeeId: settled.id,
+            amount: 20_000,
+            installments: 2,
+            installmentAmount: 10_000,
+            reason: 'School admission fees',
+            status: 'repaid',
+            startMonth: start,
+            decidedById: demoAccounts.hrEmployeeId,
+            decidedAt: new Date(`${year}-01-20T05:00:00Z`),
+            repaidAt: new Date(`${year}-03-31T12:00:00Z`),
+            createdAt: new Date(`${year}-01-18T05:00:00Z`),
+         })
+         .returning({ id: loan.id });
+      await db.insert(loanRepayment).values([
+         {
+            loanId: row!.id,
+            amount: 10_000,
+            source: 'payroll',
+            month: start,
+            createdAt: new Date(`${year}-02-28T12:00:00Z`),
+         },
+         {
+            loanId: row!.id,
+            amount: 10_000,
+            source: 'payroll',
+            month: `${year}-03`,
+            createdAt: new Date(`${year}-03-31T12:00:00Z`),
+         },
+      ]);
+      loans++;
+   }
+
+   // --- Salary advances: one waiting for HR, one recovered by last month's payroll.
+   const advanceOf = (employeeId: number, percent: number) =>
+      Math.floor(((grossById.get(employeeId) ?? 0) * percent) / 100);
+   const needy = others[5];
+   if (needy) {
+      const amount = advanceOf(needy.id, 30);
+      await db.insert(loan).values({
+         employeeId: needy.id,
+         kind: 'advance',
+         percent: 30,
+         amount,
+         installments: 1,
+         installmentAmount: amount,
+         reason: 'Urgent house repair after the storm',
+         createdAt: new Date(now.getTime() - 5 * 3_600_000),
+      });
+      loans++;
+      const [who] = await db
+         .select({ first: employee.firstName, last: employee.lastName })
+         .from(employee)
+         .where(eq(employee.id, needy.id));
+      if (hr?.userId && who) {
+         await db.insert(notification).values({
+            userId: hr.userId,
+            kind: 'loan_requested',
+            title: `${who.first} ${who.last} asked for a salary advance`,
+            body: `30% of salary (BDT ${amount.toLocaleString('en-IN')}). “Urgent house repair after the storm”`,
+            href: '/payroll?tab=loans',
+            createdAt: new Date(now.getTime() - 5 * 3_600_000),
+         });
+      }
+   }
+   const early = others[9];
+   if (early) {
+      const amount = advanceOf(early.id, 25);
+      await db.insert(loan).values({
+         employeeId: early.id,
+         kind: 'advance',
+         percent: 25,
+         amount,
+         installments: 1,
+         installmentAmount: amount,
+         reason: 'Wedding in the family',
+         status: 'active',
+         startMonth: lastMonth,
+         decidedById: demoAccounts.hrEmployeeId,
+         decidedAt: new Date(`${lastMonth}-10T05:00:00Z`),
+         createdAt: new Date(`${lastMonth}-09T05:00:00Z`),
+      });
+      loans++;
+   }
+
    return {
       leaveRequests: requests.length,
       attendance: rows.length,
       holidays: holidayRows.length,
       corrections,
+      salaries: salaries.length,
+      loans,
    };
 }
