@@ -18,7 +18,7 @@ import {
    DialogTitle,
 } from '@/components/ui/dialog';
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from '@/components/ui/empty';
-import { Input } from '@/components/ui/input';
+import { DatePicker, MonthPicker } from '@/components/ui/date-picker';
 import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import {
@@ -206,29 +206,24 @@ function ApplySheet({ open, onOpenChange }: { open: boolean; onOpenChange: (o: b
                <div className='grid grid-cols-2 gap-4'>
                   <div className='flex flex-col gap-1.5'>
                      <Label htmlFor='leave-start'>From</Label>
-                     <Input
+                     <DatePicker
                         id='leave-start'
-                        type='date'
                         value={form.startDate}
-                        onChange={(e) =>
+                        onChange={(v) =>
                            set({
-                              startDate: e.target.value,
-                              endDate:
-                                 form.endDate && form.endDate >= e.target.value
-                                    ? form.endDate
-                                    : e.target.value,
+                              startDate: v,
+                              endDate: form.endDate && form.endDate >= v ? form.endDate : v,
                            })
                         }
                      />
                   </div>
                   <div className='flex flex-col gap-1.5'>
                      <Label htmlFor='leave-end'>To</Label>
-                     <Input
+                     <DatePicker
                         id='leave-end'
-                        type='date'
-                        min={form.startDate}
+                        min={form.startDate || undefined}
                         value={form.endDate}
-                        onChange={(e) => set({ endDate: e.target.value })}
+                        onChange={(v) => set({ endDate: v })}
                      />
                   </div>
                </div>
@@ -449,11 +444,12 @@ function Requests({ scope }: { scope: Scope }) {
                            ))}
                         </SelectContent>
                      </Select>
-                     <Input
-                        type='month'
+                     <MonthPicker
                         value={month}
-                        onChange={(e) => setParams({ month: e.target.value || null, page: null })}
-                        className='h-10 w-44 rounded-full bg-card'
+                        onChange={(v) => setParams({ month: v || null, page: null })}
+                        clearable
+                        placeholder='Any month'
+                        className='h-10 w-48 rounded-full'
                         aria-label='Month'
                      />
                   </>

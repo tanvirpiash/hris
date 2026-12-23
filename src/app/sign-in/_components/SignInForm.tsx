@@ -1,7 +1,7 @@
 'use client';
 
 import { zodResolver } from '@hookform/resolvers/zod';
-import { CircleAlert, Loader2, Sparkles } from 'lucide-react';
+import { CircleAlert, Loader2, Sparkles, UserRound } from 'lucide-react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useState, useTransition } from 'react';
 import { useForm } from 'react-hook-form';
@@ -33,17 +33,21 @@ export function SignInForm({ demoEnabled = false }: { demoEnabled?: boolean }) {
    const [isLoading, setLoading] = useState(false);
    const [formError, setFormError] = useState<string | null>(null);
    const [isDemoPending, startDemo] = useTransition();
+   const [demoRole, setDemoRole] = useState<'hr' | 'employee' | null>(null);
 
-   function onDemo() {
+   function onDemo(role: 'hr' | 'employee') {
       setFormError(null);
+      setDemoRole(role);
       startDemo(async () => {
-         const result = await signInAsDemo();
+         const result = await signInAsDemo(role);
          if (!result.ok) {
             setFormError(result.error);
             toast.error(result.error);
             return;
          }
-         toast.success('Signed in to the demo');
+         toast.success(
+            role === 'hr' ? 'Signed in to the demo as HR' : 'Signed in to the demo as an employee',
+         );
          router.push(callbackUrl);
          router.refresh();
       });
@@ -138,23 +142,33 @@ export function SignInForm({ demoEnabled = false }: { demoEnabled?: boolean }) {
                      <span className='h-px flex-1 bg-border' />
                   </div>
                   <div className='flex flex-col gap-2'>
-                     <Button
-                        type='button'
-                        variant='outline'
-                        className='h-11 w-full rounded-full'
-                        disabled={isLoading || isDemoPending}
-                        onClick={onDemo}
-                     >
-                        {isDemoPending ? (
-                           <Loader2 className='size-4 animate-spin' aria-hidden />
-                        ) : (
-                           <Sparkles className='size-4 text-brand-accent' aria-hidden />
-                        )}
-                        Try the demo
-                     </Button>
+                     <div className='grid grid-cols-2 gap-2'>
+                        {(
+                           [
+                              { role: 'hr', label: 'Demo as HR', Icon: Sparkles },
+                              { role: 'employee', label: 'Demo as employee', Icon: UserRound },
+                           ] as const
+                        ).map(({ role, label, Icon }) => (
+                           <Button
+                              key={role}
+                              type='button'
+                              variant='outline'
+                              className='h-11 w-full rounded-full'
+                              disabled={isLoading || isDemoPending}
+                              onClick={() => onDemo(role)}
+                           >
+                              {isDemoPending && demoRole === role ? (
+                                 <Loader2 className='size-4 animate-spin' aria-hidden />
+                              ) : (
+                                 <Icon className='size-4 text-brand-accent' aria-hidden />
+                              )}
+                              {label}
+                           </Button>
+                        ))}
+                     </div>
                      <p className='text-center text-xs text-muted-foreground'>
-                        Explore as the HR manager of a sample company. The demo resets every night at 00:00
-                        (Dhaka).
+                        Explore a sample company as its HR manager, or as an employee who checks in, asks for
+                        leave and sees payslips. The demo resets every night at 00:00 (Dhaka).
                      </p>
                   </div>
                </>

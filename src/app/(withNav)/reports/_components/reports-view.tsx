@@ -6,6 +6,7 @@ import { useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from '@/components/ui/empty';
+import { MonthPicker } from '@/components/ui/date-picker';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Skeleton } from '@/components/ui/skeleton';
@@ -253,16 +254,11 @@ export function ReportsView({ today }: { today: string }) {
                </p>
             </div>
             <div className='flex flex-wrap items-center gap-2'>
-               <Input
-                  type='month'
+               <MonthPicker
                   value={month}
                   max={thisMonth}
-                  onChange={(e) =>
-                     setParams({
-                        month: e.target.value && e.target.value !== thisMonth ? e.target.value : null,
-                     })
-                  }
-                  className='h-10 w-44 rounded-full bg-card'
+                  onChange={(v) => setParams({ month: v && v !== thisMonth ? v : null })}
+                  className='h-10 w-48 rounded-full'
                   aria-label='Month'
                />
                <Select

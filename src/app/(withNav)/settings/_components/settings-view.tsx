@@ -27,7 +27,9 @@ import {
    DialogTitle,
 } from '@/components/ui/dialog';
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from '@/components/ui/empty';
+import { DatePicker, TimePicker } from '@/components/ui/date-picker';
 import { Input } from '@/components/ui/input';
+import { TimezonePicker } from '@/components/ui/timezone-picker';
 import { Label } from '@/components/ui/label';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Switch } from '@/components/ui/switch';
@@ -56,14 +58,6 @@ function useRefresh() {
          ),
       );
 }
-
-const TIME_ZONES: string[] = (() => {
-   try {
-      return Intl.supportedValuesOf('timeZone');
-   } catch {
-      return [];
-   }
-})();
 
 /* ---------------------------------------------------------------------------------------------- */
 
@@ -142,20 +136,22 @@ function RulesForm({ initial }: { initial: Rules }) {
          <div className='grid gap-4 sm:grid-cols-2 lg:grid-cols-4'>
             <div className='flex flex-col gap-2'>
                <Label htmlFor='office-start'>Office opens</Label>
-               <Input
+               <TimePicker
                   id='office-start'
-                  type='time'
+                  aria-label='Office opens'
+                  step={15}
                   value={form.officeStart}
-                  onChange={(e) => set({ officeStart: e.target.value })}
+                  onChange={(v) => set({ officeStart: v })}
                />
             </div>
             <div className='flex flex-col gap-2'>
                <Label htmlFor='office-end'>Office closes</Label>
-               <Input
+               <TimePicker
                   id='office-end'
-                  type='time'
+                  aria-label='Office closes'
+                  step={15}
                   value={form.officeEnd}
-                  onChange={(e) => set({ officeEnd: e.target.value })}
+                  onChange={(v) => set({ officeEnd: v })}
                />
             </div>
             <div className='flex flex-col gap-2'>
@@ -188,17 +184,7 @@ function RulesForm({ initial }: { initial: Rules }) {
 
          <div className='flex max-w-sm flex-col gap-2'>
             <Label htmlFor='timezone'>Time zone</Label>
-            <Input
-               id='timezone'
-               list='timezones'
-               value={form.timezone}
-               onChange={(e) => set({ timezone: e.target.value })}
-            />
-            <datalist id='timezones'>
-               {TIME_ZONES.map((tz) => (
-                  <option key={tz} value={tz} aria-label={tz} />
-               ))}
-            </datalist>
+            <TimezonePicker id='timezone' value={form.timezone} onChange={(tz) => set({ timezone: tz })} />
             <p className='text-xs text-muted-foreground'>Decides which calendar day a check-in belongs to.</p>
          </div>
 
@@ -484,17 +470,19 @@ function HolidayDialog({
                className='flex flex-col gap-4'
                onSubmit={(e) => {
                   e.preventDefault();
+                  if (!form.date) {
+                     toast.error('Pick the date of the holiday.');
+                     return;
+                  }
                   save.mutate({ id: holiday?.id, date: form.date, name: form.name.trim() });
                }}
             >
                <div className='flex flex-col gap-2'>
                   <Label htmlFor='holiday-date'>Date</Label>
-                  <Input
+                  <DatePicker
                      id='holiday-date'
-                     type='date'
-                     required
                      value={form.date}
-                     onChange={(e) => setForm((f) => ({ ...f, date: e.target.value }))}
+                     onChange={(v) => setForm((f) => ({ ...f, date: v }))}
                   />
                </div>
                <div className='flex flex-col gap-2'>
@@ -514,7 +502,12 @@ function HolidayDialog({
                <Button variant='outline' className='rounded-full' onClick={onClose}>
                   Cancel
                </Button>
-               <Button type='submit' form='holiday-form' className='rounded-full' disabled={save.isPending}>
+               <Button
+                  type='submit'
+                  form='holiday-form'
+                  className='rounded-full'
+                  disabled={save.isPending || !form.date}
+               >
                   {save.isPending && <Loader2 className='animate-spin' />}
                   {holiday ? 'Save' : 'Add holiday'}
                </Button>

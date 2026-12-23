@@ -2,6 +2,7 @@
 
 import { zodResolver } from '@hookform/resolvers/zod';
 import { Controller, type FieldValues, useForm } from 'react-hook-form';
+import { DatePicker } from '@/components/ui/date-picker';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
@@ -77,6 +78,20 @@ export function FieldForm({
                      render={({ field }) => {
                         const common = { id: `${id}-${f.key}`, 'aria-invalid': !!error || undefined };
                         switch (f.type) {
+                           case 'date':
+                              return (
+                                 <DatePicker
+                                    id={common.id}
+                                    invalid={!!error}
+                                    aria-label={f.label}
+                                    dropdowns
+                                    clearable={!f.required}
+                                    placeholder={f.placeholder ?? 'Pick a date'}
+                                    value={String(field.value ?? '')}
+                                    onChange={field.onChange}
+                                    onBlur={field.onBlur}
+                                 />
+                              );
                            case 'textarea':
                               return (
                                  <Textarea
@@ -151,15 +166,13 @@ export function FieldForm({
                                     type={
                                        f.type === 'number'
                                           ? 'number'
-                                          : f.type === 'date'
-                                            ? 'date'
-                                            : f.type === 'email'
-                                              ? 'email'
-                                              : f.type === 'tel'
-                                                ? 'tel'
-                                                : f.type === 'url'
-                                                  ? 'url'
-                                                  : 'text'
+                                          : f.type === 'email'
+                                            ? 'email'
+                                            : f.type === 'tel'
+                                              ? 'tel'
+                                              : f.type === 'url'
+                                                ? 'url'
+                                                : 'text'
                                     }
                                     inputMode={f.type === 'number' ? 'decimal' : undefined}
                                     min={f.min}

@@ -17,7 +17,7 @@ import {
    DialogTitle,
 } from '@/components/ui/dialog';
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from '@/components/ui/empty';
-import { Input } from '@/components/ui/input';
+import { DatePicker, TimePicker } from '@/components/ui/date-picker';
 import { Label } from '@/components/ui/label';
 import {
    Sheet,
@@ -131,13 +131,12 @@ export function CorrectionSheet({
             >
                <div className='flex flex-col gap-1.5'>
                   <Label htmlFor='fix-date'>Day</Label>
-                  <Input
+                  <DatePicker
                      id='fix-date'
-                     type='date'
                      min={addDays(today, -30)}
                      max={today}
                      value={form.date}
-                     onChange={(e) => set({ date: e.target.value })}
+                     onChange={(v) => set({ date: v })}
                   />
                </div>
                {form.date && day.data && (
@@ -150,21 +149,21 @@ export function CorrectionSheet({
                <div className='grid grid-cols-2 gap-4'>
                   <div className='flex flex-col gap-1.5'>
                      <Label htmlFor='fix-in'>Checked in at</Label>
-                     <Input
+                     <TimePicker
                         id='fix-in'
-                        type='time'
+                        aria-label='Checked in at'
                         value={form.checkIn}
-                        onChange={(e) => set({ checkIn: e.target.value })}
+                        onChange={(v) => set({ checkIn: v })}
                      />
                   </div>
                   <div className='flex flex-col gap-1.5'>
                      <Label htmlFor='fix-out'>Checked out at</Label>
-                     <Input
+                     <TimePicker
                         id='fix-out'
-                        type='time'
+                        aria-label='Checked out at'
                         value={form.checkOut}
-                        aria-invalid={!!badTimes}
-                        onChange={(e) => set({ checkOut: e.target.value })}
+                        invalid={!!badTimes}
+                        onChange={(v) => set({ checkOut: v })}
                      />
                   </div>
                </div>

@@ -366,6 +366,8 @@ export const employeeRouter = createTRPCRouter({
                     id: employee.id,
                     name: fullName,
                     designation: employee.designation,
+                    department: employee.department,
+                    officialEmail: employee.officialEmail,
                     photoKey: employee.photoKey,
                  })
                  .from(employee)
@@ -377,6 +379,8 @@ export const employeeRouter = createTRPCRouter({
                id: employee.id,
                name: fullName,
                designation: employee.designation,
+               department: employee.department,
+               officialEmail: employee.officialEmail,
                photoKey: employee.photoKey,
             })
             .from(employee)

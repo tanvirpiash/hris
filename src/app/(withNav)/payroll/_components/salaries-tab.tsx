@@ -17,6 +17,7 @@ import {
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
+import { DatePicker } from '@/components/ui/date-picker';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import {
@@ -134,12 +135,7 @@ function SalarySheet({ person, today, onClose }: { person: Person; today: string
             >
                <div className='flex flex-col gap-1.5'>
                   <Label htmlFor='sal-from'>Starts from</Label>
-                  <Input
-                     id='sal-from'
-                     type='date'
-                     value={effectiveFrom}
-                     onChange={(e) => setEffectiveFrom(e.target.value)}
-                  />
+                  <DatePicker id='sal-from' value={effectiveFrom} onChange={setEffectiveFrom} />
                   <p className='text-xs text-muted-foreground'>
                      Payroll uses the salary in force at the end of each month.
                   </p>

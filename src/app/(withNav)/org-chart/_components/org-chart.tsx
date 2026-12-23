@@ -3,6 +3,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { ChevronDown, ChevronUp, Search } from 'lucide-react';
 import Link from 'next/link';
+import { useSearchParams } from 'next/navigation';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { PersonAvatar } from '@/components/people/person-avatar';
 import { Button } from '@/components/ui/button';
@@ -50,6 +51,8 @@ function matches(p: Person, q: string) {
 type Ctx = {
    isHr: boolean;
    ownId: number | null;
+   /** Someone to point out, from `?focus=<id>` (e.g. "See in org chart" on a person card). */
+   focusId: number | null;
    query: string;
    collapsed: Set<number>;
    toggle: (id: number) => void;
@@ -81,9 +84,11 @@ function PersonCard({ node, ctx }: { node: Node; ctx: Ctx }) {
       <div
          data-org-id={node.id}
          data-hit={hit || undefined}
+         data-focus={node.id === ctx.focusId || undefined}
          className={cn(
             'relative z-10 flex w-60 flex-col rounded-2xl bg-card shadow-soft ring-1 ring-border transition-shadow',
             hit && 'ring-2 ring-primary',
+            node.id === ctx.focusId && !ctx.query && 'ring-3 ring-brand-accent shadow-lg',
             node.id === ctx.ownId && !hit && 'ring-primary/40',
             ctx.query !== '' && !hit && 'opacity-60',
          )}
@@ -181,6 +186,7 @@ export function OrgChart({ isHr, ownId }: { isHr: boolean; ownId: number | null 
    const [search, setSearch] = useState('');
    const query = search.trim().toLowerCase();
    const scroller = useRef<HTMLDivElement>(null);
+   const focusId = Number(useSearchParams().get('focus')) || null;
 
    const hits = useMemo(() => (query && data ? data.filter((p) => matches(p, query)) : []), [data, query]);
    const managers = useMemo(
@@ -189,11 +195,15 @@ export function OrgChart({ isHr, ownId }: { isHr: boolean; ownId: number | null 
    );
 
    // The tree is usually wider than the screen: start centred on the top of the chart.
+   // With `?focus=<id>`, bring that person into view instead.
    const loaded = !!data;
    useEffect(() => {
       const el = scroller.current;
-      if (loaded && el) el.scrollLeft = (el.scrollWidth - el.clientWidth) / 2;
-   }, [loaded]);
+      if (!loaded || !el) return;
+      const target = focusId ? el.querySelector('[data-focus]') : null;
+      if (target) target.scrollIntoView({ block: 'center', inline: 'center' });
+      else el.scrollLeft = (el.scrollWidth - el.clientWidth) / 2;
+   }, [loaded, focusId]);
 
    // While searching, open every branch so matches are visible, and bring the first one into view.
    const effectiveCollapsed = query ? new Set<number>() : collapsed;
@@ -207,6 +217,7 @@ export function OrgChart({ isHr, ownId }: { isHr: boolean; ownId: number | null 
    const ctx: Ctx = {
       isHr,
       ownId,
+      focusId,
       query,
       collapsed: effectiveCollapsed,
       toggle: (id) =>

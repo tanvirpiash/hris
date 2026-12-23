@@ -22,12 +22,12 @@ bun run dev
 With no `DATABASE_URL`, an embedded **PGlite** database is created in `./.pglite`, migrated and seeded on
 first start with a demo company of ~60 synthetic employees. Uploaded files go to `./.data/storage`.
 
-| Account                    | Who                             | Can do                         |
-| -------------------------- | ------------------------------- | ------------------------------ |
-| `admin` / `admin12345`     | Nusrat Jahan, HR Manager        | Everything, for every employee |
-| `employee` / `password123` | Tanvir Ahmed, Software Engineer | Their own profile only         |
+| Account                    | Who                             | Can do                                                   |
+| -------------------------- | ------------------------------- | -------------------------------------------------------- |
+| `admin` / `admin12345`     | Nusrat Jahan, HR Manager        | Everything, for every employee                           |
+| `employee` / `password123` | Tanvir Ahmed, Software Engineer | Their own profile, attendance, leave, payslips and loans |
 
-**Try the demo** on the sign-in page signs in as the HR manager.
+On the sign-in page, **Demo as HR** signs in as the HR manager and **Demo as employee** as Tanvir Ahmed, no password needed.
 
 ## What's inside
 

@@ -9,8 +9,8 @@ import { useQuery } from '@tanstack/react-query';
 import {
    ArrowRight,
    Cake,
-   CheckCircle2,
-   Circle,
+   Check,
+   Plus,
    PartyPopper,
    UserCheck,
    UserMinus,
@@ -20,6 +20,7 @@ import {
 import Link from 'next/link';
 import { useMemo } from 'react';
 import { PersonAvatar } from '@/components/people/person-avatar';
+import { PersonCard } from '@/components/people/person-card';
 import { Panel } from '@/components/profile/info-card';
 import { formatDate } from '@/components/profile/value';
 import { Card } from '@/components/ui/card';
@@ -58,7 +59,7 @@ function Ring({ percent }: { percent: number }) {
    );
 }
 
-function MyOverview() {
+function MyOverview({ isHr }: { isHr: boolean }) {
    const trpc = useTRPC();
    const { data, isPending } = useQuery(trpc.employee.myOverview.queryOptions());
    if (isPending) return <Skeleton className='h-72 rounded-2xl' />;
@@ -107,11 +108,19 @@ function MyOverview() {
                               href={i.section ? `/profile/${i.section}` : '/profile'}
                               className='group flex items-center gap-2.5 rounded-lg px-2 py-1.5 hover:bg-accent'
                            >
-                              {i.done ? (
-                                 <CheckCircle2 className='size-4 text-success' />
-                              ) : (
-                                 <Circle className='size-4 text-muted-foreground' />
-                              )}
+                              {/* Status chips, not circles: an empty circle reads as a radio button. */}
+                              <span
+                                 aria-hidden
+                                 className={cn(
+                                    'flex size-5 shrink-0 items-center justify-center rounded-md',
+                                    i.done
+                                       ? 'bg-success/12 text-success'
+                                       : 'bg-primary/10 text-primary group-hover:bg-primary group-hover:text-primary-foreground',
+                                 )}
+                              >
+                                 {i.done ? <Check className='size-3.5' /> : <Plus className='size-3.5' />}
+                              </span>
+                              <span className='sr-only'>{i.done ? 'Done:' : 'To do:'}</span>
                               <span className={cn('flex-1', i.done && 'text-muted-foreground line-through')}>
                                  {i.label}
                               </span>
@@ -126,28 +135,41 @@ function MyOverview() {
             </Panel>
             <Panel title='Your people'>
                {data.manager && (
-                  <div className='mb-4 flex items-center gap-3 rounded-xl bg-accent/60 p-3'>
+                  <PersonCard
+                     person={data.manager}
+                     isHr={isHr}
+                     className='mb-4 flex w-full items-center gap-3 bg-accent/60 p-3 hover:bg-accent'
+                  >
                      <PersonAvatar name={data.manager.name} photoUrl={data.manager.photoUrl} />
-                     <div className='min-w-0'>
-                        <p className='eyebrow'>Your manager</p>
-                        <p className='truncate font-semibold'>{data.manager.name}</p>
-                        <p className='truncate text-xs text-muted-foreground'>{data.manager.designation}</p>
-                     </div>
-                  </div>
+                     <span className='min-w-0'>
+                        <span className='eyebrow block'>Your manager</span>
+                        <span className='block truncate font-semibold'>{data.manager.name}</span>
+                        <span className='block truncate text-xs text-muted-foreground'>
+                           {data.manager.designation}
+                        </span>
+                     </span>
+                  </PersonCard>
                )}
                <p className='eyebrow mb-2'>Teammates</p>
-               <div className='flex flex-wrap gap-3'>
+               <div className='grid grid-cols-2 gap-1'>
                   {data.team.map((t) => (
-                     <div key={t.id} className='flex w-[calc(50%-0.375rem)] items-center gap-2'>
+                     <PersonCard
+                        key={t.id}
+                        person={t}
+                        isHr={isHr}
+                        className='flex min-w-0 items-center gap-2 px-2 py-1.5'
+                     >
                         <PersonAvatar name={t.name} photoUrl={t.photoUrl} className='size-8' />
-                        <div className='min-w-0'>
-                           <p className='truncate text-sm font-medium'>{t.name}</p>
-                           <p className='truncate text-xs text-muted-foreground'>{t.designation}</p>
-                        </div>
-                     </div>
+                        <span className='min-w-0'>
+                           <span className='block truncate text-sm font-medium'>{t.name}</span>
+                           <span className='block truncate text-xs text-muted-foreground'>
+                              {t.designation}
+                           </span>
+                        </span>
+                     </PersonCard>
                   ))}
                   {data.team.length === 0 && (
-                     <p className='text-sm text-muted-foreground'>No teammates yet.</p>
+                     <p className='col-span-2 text-sm text-muted-foreground'>No teammates yet.</p>
                   )}
                </div>
             </Panel>
@@ -181,6 +203,7 @@ function Stat({
 }
 
 function DepartmentChart({ rows }: { rows: Hr['byDepartment'] }) {
+   const total = rows.reduce((n, r) => n + r.n, 0);
    const definition = useMemo(
       () =>
          defineChart({
@@ -203,9 +226,25 @@ function DepartmentChart({ rows }: { rows: Hr['byDepartment'] }) {
                   axis: { ticks: { size: 0 }, line: false },
                },
             },
-            tooltip,
+            // The default tooltip labels values by channel ("x 14, y Engineering"): name them instead.
+            tooltip: {
+               use: tooltip,
+               content: (points) => {
+                  const datum = points[0]?.datum as { department: string; people: number } | undefined;
+                  if (!datum) return { rows: [] };
+                  const share = total ? Math.round((datum.people / total) * 100) : 0;
+                  return {
+                     title: datum.department,
+                     color: 'var(--chart-1)',
+                     rows: [
+                        { label: 'People', value: String(datum.people) },
+                        { label: 'Share of company', value: `${share}%` },
+                     ],
+                  };
+               },
+            },
          }),
-      [rows],
+      [rows, total],
    );
    return (
       <Chart
@@ -347,7 +386,7 @@ function HrOverview() {
 export function Overview({ isHr }: { isHr: boolean }) {
    return (
       <div className='flex flex-col gap-10'>
-         <MyOverview />
+         <MyOverview isHr={isHr} />
          {isHr && <HrOverview />}
       </div>
    );

@@ -34,6 +34,7 @@ import {
    DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from '@/components/ui/empty';
+import { MonthPicker } from '@/components/ui/date-picker';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
@@ -653,12 +654,12 @@ function DecideDialog({
                   <Label htmlFor='loan-start'>
                      {advance ? 'Recover from the payroll of' : 'First instalment from the payroll of'}
                   </Label>
-                  <Input
+                  <MonthPicker
                      id='loan-start'
-                     type='month'
                      min={earliestStart}
                      value={startMonth}
-                     onChange={(e) => setStartMonth(e.target.value)}
+                     onChange={setStartMonth}
+                     invalid={!!startMonth && startMonth < earliestStart}
                   />
                   <p className='text-xs text-muted-foreground'>
                      Earliest: {monthName(earliestStart)} (earlier payrolls are finalized).
@@ -677,7 +678,10 @@ function DecideDialog({
                </Button>
                <Button
                   variant={decision === 'rejected' ? 'destructive' : 'default'}
-                  disabled={decide.isPending || (decision === 'approved' && !startMonth)}
+                  disabled={
+                     decide.isPending ||
+                     (decision === 'approved' && (!startMonth || startMonth < earliestStart))
+                  }
                   onClick={() =>
                      decide.mutate({
                         id: loan.id,
@@ -836,13 +840,14 @@ function PlanDialog({
                </div>
                <div className='flex flex-col gap-1.5'>
                   <Label htmlFor='plan-next'>Next deduction from</Label>
-                  <Input
+                  <MonthPicker
                      id='plan-next'
-                     type='month'
                      min={earliestStart}
                      value={form.next}
-                     aria-invalid={!nextOk}
-                     onChange={(e) => setForm((f) => ({ ...f, next: e.target.value }))}
+                     invalid={!nextOk}
+                     clearable
+                     placeholder='Keep current schedule'
+                     onChange={(v) => setForm((f) => ({ ...f, next: v }))}
                   />
                </div>
             </div>

@@ -7,7 +7,7 @@ import { env } from '@/env';
 import { db } from '@/server/db';
 import { eq } from 'drizzle-orm';
 import * as schema from '@/server/db/schema/auth';
-import { demoAccount, demoEnabled } from '@/server/demo';
+import { demoEnabled, demoUsernames } from '@/server/demo';
 
 /** Admin endpoints that would let one demo visitor lock everyone else out of the shared account. */
 const DEMO_PROTECTED_ADMIN_PATHS = new Set([
@@ -23,10 +23,10 @@ const forbidden = () => {
    throw new APIError('FORBIDDEN', { message: 'The shared demo account can’t be changed.' });
 };
 
-/** In demo mode, block changes to the shared demo account (it is reset nightly anyway). */
+/** In demo mode, block changes to the shared demo accounts (they are reset nightly anyway). */
 const protectDemoAccount = createAuthMiddleware(async (ctx) => {
    if (!demoEnabled()) return;
-   const demoUsername = demoAccount().username;
+   const protectedNames = demoUsernames();
 
    if (DEMO_PROTECTED_ADMIN_PATHS.has(ctx.path)) {
       const userId = (ctx.body as { userId?: unknown } | undefined)?.userId;
@@ -36,14 +36,15 @@ const protectDemoAccount = createAuthMiddleware(async (ctx) => {
          .from(schema.user)
          .where(eq(schema.user.id, userId))
          .limit(1);
-      if (target?.username === demoUsername) forbidden();
+      if (target?.username && protectedNames.has(target.username)) forbidden();
       return;
    }
 
    if (ctx.path === '/change-password' || ctx.path === '/change-email' || ctx.path === '/update-user') {
       // Hooks run before the endpoint resolves the session, so load it here.
       const session = await getSessionFromCtx(ctx);
-      if (session && 'username' in session.user && session.user.username === demoUsername) forbidden();
+      const name = session && 'username' in session.user ? session.user.username : null;
+      if (typeof name === 'string' && protectedNames.has(name)) forbidden();
    }
 });
 

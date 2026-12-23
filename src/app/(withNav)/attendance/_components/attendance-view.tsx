@@ -10,7 +10,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from '@/components/ui/empty';
-import { Input } from '@/components/ui/input';
+import { DatePicker } from '@/components/ui/date-picker';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
@@ -174,12 +174,12 @@ function DailyView({
                >
                   <ChevronLeft />
                </Button>
-               <Input
-                  type='date'
+               <DatePicker
                   value={date}
                   max={today}
-                  onChange={(e) => e.target.value && onDate(e.target.value)}
-                  className='h-10 w-44 rounded-full bg-card'
+                  onChange={(v) => v && onDate(v)}
+                  className='h-10 w-44 rounded-full'
+                  aria-label='Day'
                />
                <Button
                   variant='outline'

@@ -4,15 +4,18 @@ import { APIError } from 'better-auth/api';
 import { headers } from 'next/headers';
 import { auth } from '@/lib/auth';
 import { seed } from '@/server/db/seed';
-import { demoAccount, demoEnabled } from '@/server/demo';
+import { demoAccount, demoEnabled, type DemoRole } from '@/server/demo';
 
 /**
- * "Try the demo": signs in as the shared demo account. The password never leaves the server;
- * the session cookie is set by Better Auth's `nextCookies` plugin.
+ * Demo buttons: signs in as one of the shared demo accounts, the HR manager or an employee. The
+ * password never leaves the server; the session cookie is set by Better Auth's `nextCookies` plugin.
  */
-export async function signInAsDemo(): Promise<{ ok: true } | { ok: false; error: string }> {
+export async function signInAsDemo(
+   role: DemoRole = 'hr',
+): Promise<{ ok: true } | { ok: false; error: string }> {
    if (!demoEnabled()) return { ok: false, error: 'The demo is not available.' };
-   const { username, password } = demoAccount();
+   if (role !== 'hr' && role !== 'employee') return { ok: false, error: 'Unknown demo account.' };
+   const { username, password } = demoAccount(role);
    try {
       // Fresh / never-reset database: load the demo data first. `seed` only runs on an EMPTY
       // database (it is a no-op as soon as any user exists), so it can never overwrite real data.

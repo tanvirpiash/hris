@@ -36,6 +36,7 @@ import {
    DialogTitle,
 } from '@/components/ui/dialog';
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from '@/components/ui/empty';
+import { MonthPicker } from '@/components/ui/date-picker';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
@@ -316,12 +317,11 @@ export function RunTab({ today }: { today: string }) {
    return (
       <div className='flex flex-col gap-5'>
          <div className='flex flex-wrap items-center gap-3'>
-            <Input
-               type='month'
+            <MonthPicker
                value={month}
                max={thisMonth}
-               onChange={(e) => e.target.value && setParams({ month: e.target.value })}
-               className='h-10 w-48 rounded-full bg-card'
+               onChange={(v) => v && setParams({ month: v })}
+               className='h-10 w-48 rounded-full'
                aria-label='Payroll month'
             />
             <div className='flex flex-wrap gap-2'>
