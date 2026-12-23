@@ -15,6 +15,13 @@
       "when": 1798020079982,
       "tag": "0001_attendance_leave",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1798021946927,
+      "tag": "0002_notifications_corrections",
+      "breakpoints": true
     }
   ]
 }

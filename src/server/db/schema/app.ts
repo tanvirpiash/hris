@@ -411,3 +411,66 @@ export const leaveRequest = pgTable(
       index('leave_status_idx').on(t.status),
    ],
 );
+
+/**
+ * A fix to one day's attendance (forgot to check in or out), approved like leave: by the
+ * employee's manager or HR. Approving writes the times into `attendance`.
+ */
+export const attendanceCorrection = pgTable(
+   'attendance_correction',
+   {
+      id: serial().primaryKey(),
+      employeeId: owner(),
+      date: date({ mode: 'string' }).notNull(),
+      checkIn: timestamp({ withTimezone: true }).notNull(),
+      checkOut: timestamp({ withTimezone: true }).notNull(),
+      reason: text().notNull(),
+      status: leaveStatusEnum().notNull().default('pending'),
+      decidedById: integer().references(() => employee.id, { onDelete: 'set null' }),
+      decidedAt: timestamp({ withTimezone: true }),
+      decisionNote: text(),
+      ...timestamps,
+   },
+   (t) => [
+      index('correction_employee_status_idx').on(t.employeeId, t.status),
+      index('correction_status_idx').on(t.status),
+   ],
+);
+
+// ---------------------------------------------------------------------------------------------
+// Notifications
+// ---------------------------------------------------------------------------------------------
+
+/** An in-app notice for one user (the bell). Sent by email too when the user opted in. */
+export const notification = pgTable(
+   'notification',
+   {
+      id: serial().primaryKey(),
+      userId: text()
+         .notNull()
+         .references(() => user.id, { onDelete: 'cascade' }),
+      /** leave_requested · leave_decided · correction_requested · correction_decided · missed_checkout */
+      kind: text().notNull(),
+      title: text().notNull(),
+      body: text(),
+      /** Where clicking it goes (an in-app path). */
+      href: text(),
+      /** Set for notices that must be sent once only (e.g. one reminder per missed check-out). */
+      dedupeKey: text(),
+      readAt: timestamp({ withTimezone: true }),
+      createdAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
+   },
+   (t) => [
+      index('notification_user_created_idx').on(t.userId, t.createdAt),
+      uniqueIndex('notification_user_dedupe_idx').on(t.userId, t.dedupeKey),
+   ],
+);
+
+/** Per-user settings that aren't part of the employee profile. */
+export const userPreference = pgTable('user_preference', {
+   userId: text()
+      .primaryKey()
+      .references(() => user.id, { onDelete: 'cascade' }),
+   emailNotifications: boolean().notNull().default(false),
+   ...timestamps,
+});

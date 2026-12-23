@@ -1,6 +1,6 @@
 'use client';
 
-import { LogOut } from 'lucide-react';
+import { LogOut, Settings, UserRound } from 'lucide-react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import { toast } from 'sonner';
@@ -19,6 +19,7 @@ import {
 import { authClient } from '@/lib/auth-client';
 import { cn } from '@/lib/utils';
 import { isNavItemActive, NAV_ITEMS } from './nav-items';
+import { NotificationBell } from './notification-bell';
 
 export type ShellUser = {
    name: string;
@@ -64,7 +65,7 @@ function NavTabs({
                   title={compact ? item.label : undefined}
                   className={cn(
                      'flex h-9 shrink-0 items-center gap-2 rounded-full px-4 text-sm font-medium whitespace-nowrap transition-colors',
-                     compact && 'px-3 xl:px-4',
+                     compact && 'px-3',
                      active
                         ? 'bg-primary text-primary-foreground shadow-soft'
                         : 'text-nav-muted-foreground hover:bg-accent hover:text-accent-foreground',
@@ -95,11 +96,11 @@ function UserMenu({ user }: { user: ShellUser }) {
    return (
       <DropdownMenu>
          <DropdownMenuTrigger
-            render={<Button variant='ghost' className='h-10 gap-2.5 rounded-full pr-3 pl-1' />}
+            render={<Button variant='ghost' className='h-10 gap-2.5 rounded-full pr-3 pl-1 lg:pr-1' />}
             aria-label='Open user menu'
          >
             <PersonAvatar name={user.name} photoUrl={user.photoUrl} className='size-8' />
-            <span className='hidden flex-col items-start leading-tight sm:flex'>
+            <span className='hidden flex-col items-start leading-tight sm:flex lg:hidden'>
                <span className='text-sm font-semibold'>{user.name}</span>
                <span className='text-xs text-muted-foreground'>
                   {user.role === 'admin' ? 'HR admin' : user.designation}
@@ -112,7 +113,17 @@ function UserMenu({ user }: { user: ShellUser }) {
                <p className='truncate text-xs font-normal text-muted-foreground'>{user.email}</p>
             </DropdownMenuLabel>
             <DropdownMenuSeparator />
-            <DropdownMenuItem onClick={() => router.push('/profile')}>My profile</DropdownMenuItem>
+            <DropdownMenuItem onClick={() => router.push('/profile')}>
+               <UserRound className='h-4 w-4' />
+               My profile
+            </DropdownMenuItem>
+            {user.role === 'admin' && (
+               // Company settings live here rather than in the tabs, which are full on laptop screens.
+               <DropdownMenuItem onClick={() => router.push('/settings')}>
+                  <Settings className='h-4 w-4' />
+                  Company settings
+               </DropdownMenuItem>
+            )}
             <DropdownMenuSeparator />
             <DropdownMenuItem variant='destructive' onClick={() => void handleSignOut()}>
                <LogOut className='h-4 w-4' />
@@ -132,11 +143,12 @@ export function AppShell({ user, children }: { user: ShellUser; children: React.
    return (
       <div className='flex h-screen flex-col overflow-hidden'>
          <header className='sticky top-0 z-40 shrink-0 border-b border-nav-border bg-nav/90 text-nav-foreground backdrop-blur'>
-            <div className='mx-auto flex h-16 max-w-7xl items-center gap-6 px-4 md:px-6'>
+            <div className='mx-auto flex h-16 max-w-7xl items-center gap-4 px-4 md:px-6'>
                <Brand />
                <NavTabs isHr={isHr} compact className='hidden lg:flex' />
                <div className='ml-auto flex items-center gap-2'>
                   <ThemeToggle />
+                  <NotificationBell />
                   <UserMenu user={user} />
                </div>
             </div>

@@ -135,3 +135,16 @@ export function dayStatus(opts: {
    if (date === today) return 'today';
    return 'absent';
 }
+
+/** "23 Dec 2026" for an ISO date, the same on every machine (no time-zone shift). */
+export const dateLabel = (iso: string) =>
+   new Date(`${iso}T00:00:00Z`).toLocaleDateString('en-GB', {
+      day: 'numeric',
+      month: 'short',
+      year: 'numeric',
+      timeZone: 'UTC',
+   });
+
+/** Days from `start` to `end` as "23 Dec 2026" or "23 – 26 Dec 2026"-style text. */
+export const rangeLabel = (start: string, end: string) =>
+   start === end ? dateLabel(start) : `${dateLabel(start)} – ${dateLabel(end)}`;

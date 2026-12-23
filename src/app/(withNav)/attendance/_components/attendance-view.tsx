@@ -1,7 +1,7 @@
 'use client';
 
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
-import { ArrowLeft, ChevronLeft, ChevronRight, Users } from 'lucide-react';
+import { ArrowLeft, ChevronLeft, ChevronRight, Users, Wrench } from 'lucide-react';
 import Link from 'next/link';
 import { PersonAvatar } from '@/components/people/person-avatar';
 import { Panel } from '@/components/profile/info-card';
@@ -18,6 +18,7 @@ import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { MonthCalendar, StatusLegend } from '@/components/work/month-calendar';
 import { hoursText, STATUS, timeIn } from '@/components/work/status';
 import { TodayCard } from '@/components/work/today-card';
+import { Corrections } from './corrections';
 import { useUrlState } from '@/hooks/use-url-state';
 import { addDays, type DayStatus } from '@/lib/calendar';
 import { DEPARTMENTS, label } from '@/lib/options';
@@ -346,10 +347,17 @@ export function AttendanceView({
 }) {
    const trpc = useTRPC();
    const [params, setParams] = useUrlState();
-   const tab = params.get('tab') === 'team' && canSeeTeam ? 'team' : 'me';
+   const requestedTab = params.get('tab');
+   const tab =
+      requestedTab === 'team' && canSeeTeam
+         ? 'team'
+         : requestedTab === 'corrections' && (selfId || canSeeTeam)
+           ? 'corrections'
+           : 'me';
    const month = params.get('month') ?? today.slice(0, 7);
    const date = params.get('date') ?? today;
    const viewing = Number(params.get('employee')) || null;
+   const pendingFixes = useQuery({ ...trpc.correction.pendingCount.queryOptions(), enabled: canSeeTeam });
    const person = useQuery({
       ...trpc.employee.profile.queryOptions({ id: viewing ?? 0 }),
       enabled: !!viewing,
@@ -363,13 +371,29 @@ export function AttendanceView({
                <h1 className='text-3xl font-extrabold'>Attendance</h1>
                <p className='text-muted-foreground'>Check in, see your month and who is in today.</p>
             </div>
-            {canSeeTeam && !viewing && (
-               <Tabs value={tab} onValueChange={(v) => setParams({ tab: v === 'me' ? null : String(v) })}>
+            {(canSeeTeam || selfId) && !viewing && (
+               <Tabs
+                  value={tab}
+                  onValueChange={(v) =>
+                     setParams({ tab: v === 'me' ? null : String(v), view: null, fix: null })
+                  }
+               >
                   <TabsList>
                      <TabsTrigger value='me'>My attendance</TabsTrigger>
-                     <TabsTrigger value='team'>
-                        <Users className='size-4' />
-                        {isHr ? 'Who’s in' : 'My team'}
+                     {canSeeTeam && (
+                        <TabsTrigger value='team'>
+                           <Users className='size-4' />
+                           {isHr ? 'Who’s in' : 'My team'}
+                        </TabsTrigger>
+                     )}
+                     <TabsTrigger value='corrections'>
+                        <Wrench className='size-4' />
+                        Corrections
+                        {(pendingFixes.data ?? 0) > 0 && (
+                           <span className='ml-1 rounded-full bg-brand-accent px-1.5 text-xs font-bold text-white'>
+                              {pendingFixes.data}
+                           </span>
+                        )}
                      </TabsTrigger>
                   </TabsList>
                </Tabs>
@@ -412,6 +436,8 @@ export function AttendanceView({
                   onMonth={(m) => setParams({ month: m })}
                />
             </div>
+         ) : tab === 'corrections' ? (
+            <Corrections today={today} hasProfile={!!selfId} canApprove={canSeeTeam} isHr={isHr} />
          ) : tab === 'team' ? (
             <DailyView
                date={date}

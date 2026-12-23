@@ -2,13 +2,14 @@ import { TRPCError } from '@trpc/server';
 import { and, asc, count, desc, eq, gte, inArray, lte, ne, or, type SQL, sql } from 'drizzle-orm';
 import { alias } from 'drizzle-orm/pg-core';
 import { z } from 'zod';
-import { leaveDays, localDate } from '@/lib/calendar';
+import { leaveDays, localDate, monthRange, rangeLabel } from '@/lib/calendar';
 import { fileUrl } from '@/lib/files';
 import { DEPARTMENTS, LEAVE_STATUSES, values } from '@/lib/options';
 import { db } from '@/server/db';
 import { employee, leaveRequest, leaveType } from '@/server/db/schema';
 import { loadHolidays, loadRules } from '@/server/workforce/data';
-import { assertCanSeeWork, isManagerOf, ownEmployeeId, type Viewer } from '../access';
+import { approversOf, notify, usersOfEmployees } from '@/server/notify';
+import { assertCanApprove, assertCanSeeWork, nameOf, ownEmployeeId } from '../access';
 import { createTRPCRouter, viewerProcedure } from '../trpc';
 
 const isoDate = z.iso.date();
@@ -64,15 +65,6 @@ async function balancesOf(employeeId: number, year: number) {
             remaining: t.yearlyAllowance === null ? null : Math.max(0, t.yearlyAllowance - used - pending),
          };
       });
-}
-
-/** May the viewer decide this request? The requester's manager or HR, never the requester. */
-async function assertCanDecide(viewer: Viewer, requesterId: number) {
-   if (viewer.employeeId === requesterId) {
-      throw new TRPCError({ code: 'FORBIDDEN', message: 'You can’t approve your own leave.' });
-   }
-   if (viewer.isHr || (await isManagerOf(viewer, requesterId))) return;
-   throw new TRPCError({ code: 'FORBIDDEN', message: 'Only their manager or HR can decide this request.' });
 }
 
 const applyInput = z
@@ -156,6 +148,56 @@ async function check(employeeId: number, input: z.output<typeof applyInput>) {
    return { days, type };
 }
 
+/** Someone's team: themself, their manager, colleagues with the same manager, direct reports. */
+async function teamOf(employeeId: number | null) {
+   if (!employeeId) return [];
+   const [me] = await db
+      .select({ managerId: employee.managerId })
+      .from(employee)
+      .where(eq(employee.id, employeeId));
+   const rows = await db
+      .select({ id: employee.id })
+      .from(employee)
+      .where(
+         and(
+            ne(employee.status, 'resigned'),
+            or(
+               eq(employee.id, employeeId),
+               eq(employee.managerId, employeeId),
+               me?.managerId ? eq(employee.id, me.managerId) : undefined,
+               me?.managerId ? eq(employee.managerId, me.managerId) : undefined,
+            ),
+         ),
+      );
+   return rows.map((r) => r.id);
+}
+
+/** Approved and pending leave of these people that touches [from, to]. */
+function leaveBetween(employeeIds: number[], from: string, to: string) {
+   if (!employeeIds.length) return Promise.resolve([]);
+   return db
+      .select({
+         id: leaveRequest.id,
+         employeeId: leaveRequest.employeeId,
+         startDate: leaveRequest.startDate,
+         endDate: leaveRequest.endDate,
+         halfDay: leaveRequest.halfDay,
+         status: leaveRequest.status,
+         type: { name: leaveType.name, color: leaveType.color },
+      })
+      .from(leaveRequest)
+      .innerJoin(leaveType, eq(leaveType.id, leaveRequest.leaveTypeId))
+      .where(
+         and(
+            inArray(leaveRequest.employeeId, employeeIds),
+            inArray(leaveRequest.status, ['approved', 'pending']),
+            lte(leaveRequest.startDate, to),
+            gte(leaveRequest.endDate, from),
+         ),
+      )
+      .orderBy(asc(leaveRequest.startDate));
+}
+
 const listInput = z.object({
    /** mine: own requests; approvals: pending requests the viewer can decide; all: HR's company list. */
    scope: z.enum(['mine', 'approvals', 'all']),
@@ -216,11 +258,17 @@ export const leaveRouter = createTRPCRouter({
 
    request: viewerProcedure.input(applyInput).mutation(async ({ ctx, input }) => {
       const me = ownEmployeeId(ctx.viewer);
-      const { days } = await check(me, input);
+      const { days, type } = await check(me, input);
       const [row] = await db
          .insert(leaveRequest)
          .values({ ...input, employeeId: me, days, status: 'pending' })
          .returning({ id: leaveRequest.id });
+      await notify(await approversOf(me), {
+         kind: 'leave_requested',
+         title: `${await nameOf(me)} asked for ${type.name.toLowerCase()}`,
+         body: `${rangeLabel(input.startDate, input.endDate)}${input.halfDay ? ' (half day)' : ''} · ${days} day${days === 1 ? '' : 's'}. “${input.reason}”`,
+         href: '/leave?tab=approvals',
+      });
       return { id: row!.id, days };
    }),
 
@@ -257,7 +305,7 @@ export const leaveRouter = createTRPCRouter({
       .mutation(async ({ ctx, input }) => {
          const [req] = await db.select().from(leaveRequest).where(eq(leaveRequest.id, input.id)).limit(1);
          if (!req) throw new TRPCError({ code: 'NOT_FOUND', message: 'Request not found' });
-         await assertCanDecide(ctx.viewer, req.employeeId);
+         await assertCanApprove(ctx.viewer, req.employeeId, 'leave');
          if (req.status === 'cancelled')
             throw new TRPCError({ code: 'BAD_REQUEST', message: 'This request was cancelled.' });
          if (req.status !== 'pending' && !ctx.viewer.isHr) {
@@ -285,6 +333,19 @@ export const leaveRouter = createTRPCRouter({
                decisionNote: input.note || null,
             })
             .where(eq(leaveRequest.id, input.id));
+         const requesterUser = (await usersOfEmployees([req.employeeId])).get(req.employeeId);
+         if (requesterUser && requesterUser !== ctx.viewer.userId) {
+            const [type] = await db
+               .select({ name: leaveType.name })
+               .from(leaveType)
+               .where(eq(leaveType.id, req.leaveTypeId));
+            await notify([requesterUser], {
+               kind: 'leave_decided',
+               title: `Your ${type?.name.toLowerCase() ?? 'leave'} was ${input.decision}`,
+               body: `${rangeLabel(req.startDate, req.endDate)} · by ${await nameOf(ctx.viewer.employeeId)}${input.note ? `. “${input.note}”` : ''}`,
+               href: '/leave',
+            });
+         }
          return { ok: true };
       }),
 
@@ -372,34 +433,86 @@ export const leaveRouter = createTRPCRouter({
       return row?.n ?? 0;
    }),
 
-   /** Who is away on a date range (team / company leave calendar). */
-   onLeave: viewerProcedure.input(z.object({ from: isoDate, to: isoDate })).query(async ({ ctx, input }) => {
-      return db
-         .select({
-            id: leaveRequest.id,
-            employeeId: leaveRequest.employeeId,
-            name: fullName,
-            startDate: leaveRequest.startDate,
-            endDate: leaveRequest.endDate,
-            halfDay: leaveRequest.halfDay,
-            type: { name: leaveType.name, color: leaveType.color },
-         })
-         .from(leaveRequest)
-         .innerJoin(employee, eq(employee.id, leaveRequest.employeeId))
-         .innerJoin(leaveType, eq(leaveType.id, leaveRequest.leaveTypeId))
-         .where(
-            and(
-               eq(leaveRequest.status, 'approved'),
-               lte(leaveRequest.startDate, input.to),
-               gte(leaveRequest.endDate, input.from),
-               ctx.viewer.isHr
-                  ? undefined
-                  : or(
-                       eq(employee.managerId, ctx.viewer.employeeId ?? -1),
-                       eq(employee.id, ctx.viewer.employeeId ?? -1),
-                    ),
-            ),
-         )
-         .orderBy(asc(leaveRequest.startDate));
-   }),
+   /**
+    * Month view of who is off: approved and pending leave for the viewer's team (themself, their
+    * manager, colleagues with the same manager, their direct reports) or, for HR, the company.
+    */
+   calendar: viewerProcedure
+      .input(
+         z.object({
+            month: z.string().regex(/^\d{4}-\d{2}$/),
+            department: z.enum(values(DEPARTMENTS)).optional(),
+         }),
+      )
+      .query(async ({ ctx, input }) => {
+         const { start, end } = monthRange(input.month);
+         const team = ctx.viewer.isHr ? null : await teamOf(ctx.viewer.employeeId);
+         const people = await db
+            .select({
+               id: employee.id,
+               name: fullName,
+               designation: employee.designation,
+               department: employee.department,
+               photoKey: employee.photoKey,
+            })
+            .from(employee)
+            .where(
+               and(
+                  ne(employee.status, 'resigned'),
+                  team ? inArray(employee.id, team.length ? team : [-1]) : undefined,
+                  input.department ? eq(employee.department, input.department) : undefined,
+               ),
+            )
+            .orderBy(asc(fullName));
+         const ids = people.map((p) => p.id);
+         const [entries, holidays, rules] = await Promise.all([
+            leaveBetween(ids, start, end),
+            loadHolidays(start, end),
+            loadRules(),
+         ]);
+         return {
+            start,
+            end,
+            /** Company-local today, so the browser's own time zone doesn't matter. */
+            today: localDate(new Date(), rules.timezone),
+            scope: team ? ('team' as const) : ('company' as const),
+            workDays: rules.workDays,
+            holidays: [...holidays.byDate.entries()].map(([date, name]) => ({ date, name })),
+            // Only people with leave this month: a calendar of 60 empty rows helps nobody.
+            people: people
+               .filter((p) => entries.some((e) => e.employeeId === p.id))
+               .map((p) => ({ ...p, photoUrl: p.photoKey ? fileUrl(p.photoKey) : null })),
+            entries,
+         };
+      }),
+
+   /**
+    * Teammates of `employeeId` who are off (approved or pending) during a date range: shown while
+    * applying and while approving, so clashes are visible.
+    */
+   overlaps: viewerProcedure
+      .input(
+         z.object({
+            employeeId: id.optional(),
+            from: isoDate,
+            to: isoDate,
+         }),
+      )
+      .query(async ({ ctx, input }) => {
+         const employeeId = input.employeeId ?? ownEmployeeId(ctx.viewer);
+         await assertCanSeeWork(ctx.viewer, employeeId);
+         if (input.to < input.from) return [];
+         const team = (await teamOf(employeeId)).filter((x) => x !== employeeId);
+         if (!team.length) return [];
+         const entries = await leaveBetween(team, input.from, input.to);
+         const names = new Map(
+            (
+               await db
+                  .select({ id: employee.id, name: fullName })
+                  .from(employee)
+                  .where(inArray(employee.id, team))
+            ).map((n) => [n.id, n.name]),
+         );
+         return entries.map((e) => ({ ...e, name: names.get(e.employeeId) ?? 'Someone' }));
+      }),
 });

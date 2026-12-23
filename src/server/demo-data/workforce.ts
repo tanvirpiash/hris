@@ -2,9 +2,28 @@
  * Demo work rules, leave types, holidays, a year of leave history and 90 days of attendance for
  * the demo company. Deterministic, synthetic, and safe to run in a plain Bun script (no server-only).
  */
-import { addDays, eachDate, isWorkDay, leaveDays, localDate } from '../../lib/calendar';
+import {
+   addDays,
+   dateLabel,
+   eachDate,
+   hhmm,
+   isWorkDay,
+   leaveDays,
+   localDate,
+   zonedInstant,
+} from '../../lib/calendar';
+import { inArray } from 'drizzle-orm';
 import type { Db } from '../db';
-import { attendance, employee, holiday, leaveRequest, leaveType, orgSetting } from '../db/schema';
+import {
+   attendance,
+   attendanceCorrection,
+   employee,
+   holiday,
+   leaveRequest,
+   leaveType,
+   notification,
+   orgSetting,
+} from '../db/schema';
 import { DEFAULT_RULES, plannedDay } from '../workforce/plan';
 
 /** Bangladesh Labour Act-style leave set. */
@@ -187,7 +206,13 @@ export async function seedWorkforce(
             status === 'rejected'
                ? r.pick(['Busy release week, please pick other dates', 'Team already short that week'])
                : null,
-         createdAt: new Date(`${addDays(first, -r.int(3, 14))}T05:00:00Z`),
+         // Asked 3–14 days before it starts, but never in the future (upcoming requests).
+         createdAt: new Date(
+            Math.min(
+               Date.parse(`${addDays(first, -r.int(3, 14))}T05:00:00Z`),
+               now.getTime() - r.int(1, 72) * 3_600_000,
+            ),
+         ),
       });
       taken.set(empId, [...(taken.get(empId) ?? []), [first, end]]);
    };
@@ -248,7 +273,84 @@ export async function seedWorkforce(
          if (plan) rows.push({ employeeId: p.id, date: d, checkIn: plan.checkIn, checkOut: plan.checkOut });
       }
    }
+   // The demo employee forgot to check out on their latest working day (→ a reminder in the bell)
+   // and has asked to fix an earlier day (→ waiting in HR's approvals).
+   const staffDays = rows.filter((x) => x.employeeId === demoAccounts.staffEmployeeId).map((x) => x.date!);
+   const forgot = staffDays.at(-1);
+   const toFix = staffDays.at(-4);
+   for (const x of rows) {
+      if (x.employeeId === demoAccounts.staffEmployeeId && x.date === forgot) x.checkOut = null;
+   }
    for (let i = 0; i < rows.length; i += 1000) await db.insert(attendance).values(rows.slice(i, i + 1000));
 
-   return { leaveRequests: requests.length, attendance: rows.length, holidays: holidayRows.length };
+   const accounts = await db
+      .select({
+         id: employee.id,
+         userId: employee.userId,
+         first: employee.firstName,
+         last: employee.lastName,
+      })
+      .from(employee)
+      .where(inArray(employee.id, [demoAccounts.hrEmployeeId, demoAccounts.staffEmployeeId]));
+   const hr = accounts.find((a) => a.id === demoAccounts.hrEmployeeId);
+   const staff = accounts.find((a) => a.id === demoAccounts.staffEmployeeId);
+   let corrections = 0;
+   if (toFix && staff) {
+      const inAt = 9 * 60 + 5;
+      const outAt = 18 * 60 + 40;
+      await db.insert(attendanceCorrection).values({
+         employeeId: staff.id,
+         date: toFix,
+         checkIn: zonedInstant(toFix, inAt, rules.timezone),
+         checkOut: zonedInstant(toFix, outAt, rules.timezone),
+         reason: 'Stayed late for the release and the app logged me out before I checked out.',
+         createdAt: new Date(`${addDays(toFix, 1)}T04:00:00Z`),
+      });
+      corrections++;
+      if (hr?.userId) {
+         const staffName = `${staff.first} ${staff.last}`;
+         const pendingLeave = requests.find((q) => q.employeeId === staff.id && q.status === 'pending');
+         await db.insert(notification).values([
+            {
+               userId: hr.userId,
+               kind: 'correction_requested',
+               title: `${staffName} asked to fix their attendance`,
+               body: `${dateLabel(toFix)}: ${hhmm(inAt)} – ${hhmm(outAt)}. “Stayed late for the release…”`,
+               href: '/attendance?tab=corrections&view=approvals',
+               createdAt: new Date(`${addDays(toFix, 1)}T04:00:00Z`),
+            },
+            ...(pendingLeave
+               ? [
+                    {
+                       userId: hr.userId,
+                       kind: 'leave_requested',
+                       title: `${staffName} asked for annual leave`,
+                       body: `${dateLabel(pendingLeave.startDate!)} – ${dateLabel(pendingLeave.endDate!)} · ${pendingLeave.days} days. “${pendingLeave.reason}”`,
+                       href: '/leave?tab=approvals',
+                       createdAt: pendingLeave.createdAt as Date,
+                    },
+                 ]
+               : []),
+         ]);
+      }
+      const decided = requests.filter((q) => q.employeeId === staff.id && q.status === 'approved').at(-1);
+      if (staff.userId && decided) {
+         await db.insert(notification).values({
+            userId: staff.userId,
+            kind: 'leave_decided',
+            title: 'Your leave was approved',
+            body: `${dateLabel(decided.startDate!)} – ${dateLabel(decided.endDate!)}`,
+            href: '/leave',
+            readAt: new Date(),
+            createdAt: decided.decidedAt ?? new Date(),
+         });
+      }
+   }
+
+   return {
+      leaveRequests: requests.length,
+      attendance: rows.length,
+      holidays: holidayRows.length,
+      corrections,
+   };
 }

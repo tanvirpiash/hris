@@ -69,3 +69,23 @@ export function ownEmployeeId(viewer: Viewer) {
    }
    return viewer.employeeId;
 }
+
+/** Approving a request (leave, attendance fix): the requester's manager or HR, never the requester. */
+export async function assertCanApprove(viewer: Viewer, requesterId: number, noun = 'request') {
+   if (viewer.employeeId === requesterId) {
+      throw new TRPCError({ code: 'FORBIDDEN', message: `You can’t approve your own ${noun}.` });
+   }
+   if (viewer.isHr || (await isManagerOf(viewer, requesterId))) return;
+   throw new TRPCError({ code: 'FORBIDDEN', message: `Only their manager or HR can decide this ${noun}.` });
+}
+
+/** "First Last" for an employee id (notification text). */
+export async function nameOf(employeeId: number | null) {
+   if (!employeeId) return 'HR';
+   const [row] = await db
+      .select({ first: employee.firstName, last: employee.lastName })
+      .from(employee)
+      .where(eq(employee.id, employeeId))
+      .limit(1);
+   return row ? `${row.first} ${row.last}` : 'Someone';
+}

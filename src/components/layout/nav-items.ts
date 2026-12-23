@@ -1,10 +1,10 @@
 import {
+   BarChart3,
    CalendarCheck,
    CalendarDays,
    Home,
    type LucideIcon,
    Network,
-   Settings,
    UserRound,
    Users,
 } from 'lucide-react';
@@ -26,7 +26,7 @@ export const NAV_ITEMS: readonly NavItem[] = [
    { href: '/leave', label: 'Leave', icon: CalendarDays },
    { href: '/org-chart', label: 'Org chart', icon: Network },
    { href: '/employees', label: 'Directory', icon: Users, hrOnly: true },
-   { href: '/settings', label: 'Settings', icon: Settings, hrOnly: true },
+   { href: '/reports', label: 'Reports', icon: BarChart3, hrOnly: true },
 ];
 
 export function isNavItemActive(item: NavItem, pathname: string) {

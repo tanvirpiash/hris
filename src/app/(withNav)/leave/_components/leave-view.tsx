@@ -34,6 +34,7 @@ import { Switch } from '@/components/ui/switch';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Textarea } from '@/components/ui/textarea';
+import { OverlapList, TeamLeaveCalendar } from '@/components/work/team-calendar';
 import { useUrlState } from '@/hooks/use-url-state';
 import { DEPARTMENTS, label, LEAVE_STATUSES } from '@/lib/options';
 import { cn } from '@/lib/utils';
@@ -42,6 +43,7 @@ import { useTRPC } from '@/trpc/react';
 
 type Req = RouterOutputs['leave']['list']['rows'][number];
 type Scope = 'mine' | 'approvals' | 'all';
+type Tab = Scope | 'calendar';
 
 const STATUS_TONE: Record<string, string> = {
    pending: 'bg-highlight/18 text-warning',
@@ -129,6 +131,15 @@ function ApplySheet({ open, onOpenChange }: { open: boolean; onOpenChange: (o: b
             halfDay: form.halfDay,
          },
          { enabled: open && !!form.startDate && !!form.endDate, placeholderData: keepPreviousData },
+      ),
+   );
+   const overlaps = useQuery(
+      trpc.leave.overlaps.queryOptions(
+         { from: form.startDate, to: form.endDate },
+         {
+            enabled: open && !!form.startDate && !!form.endDate && form.endDate >= form.startDate,
+            placeholderData: keepPreviousData,
+         },
       ),
    );
    const apply = useMutation(
@@ -257,6 +268,7 @@ function ApplySheet({ open, onOpenChange }: { open: boolean; onOpenChange: (o: b
                      )}
                   </div>
                )}
+               {form.startDate && form.endDate && <OverlapList items={overlaps.data ?? []} />}
                <div className='flex flex-col gap-1.5'>
                   <Label htmlFor='leave-reason'>Reason</Label>
                   <Textarea
@@ -294,6 +306,12 @@ function DecideDialog({
    const trpc = useTRPC();
    const refresh = useRefresh();
    const [note, setNote] = useState('');
+   const overlaps = useQuery(
+      trpc.leave.overlaps.queryOptions(
+         { employeeId: req?.employeeId, from: req?.startDate ?? '', to: req?.endDate ?? '' },
+         { enabled: !!req },
+      ),
+   );
    const decide = useMutation(
       trpc.leave.decide.mutationOptions({
          onSuccess: () => {
@@ -316,6 +334,7 @@ function DecideDialog({
                   {req && `${req.type.name}, ${range(req)} (${dayText(req.days)}). “${req.reason}”`}
                </DialogDescription>
             </DialogHeader>
+            {req && <OverlapList items={overlaps.data ?? []} />}
             <div className='flex flex-col gap-1.5'>
                <Label htmlFor='decision-note'>
                   Note {decision === 'rejected' ? '(recommended)' : '(optional)'}
@@ -613,30 +632,137 @@ function Requests({ scope }: { scope: Scope }) {
    );
 }
 
+const shiftMonth = (month: string, by: number) => {
+   const [y, m] = month.split('-').map(Number) as [number, number];
+   return new Date(Date.UTC(y, m - 1 + by, 1)).toISOString().slice(0, 7);
+};
+const monthName = (month: string) =>
+   new Date(`${month}-01T00:00:00Z`).toLocaleDateString('en-GB', {
+      month: 'long',
+      year: 'numeric',
+      timeZone: 'UTC',
+   });
+
+/** Who is off this month: the viewer's team, or the company (by department) for HR. */
+function TeamCalendar({ isHr, today }: { isHr: boolean; today: string }) {
+   const trpc = useTRPC();
+   const [params, setParams] = useUrlState();
+   const thisMonth = today.slice(0, 7);
+   const month = params.get('month') ?? thisMonth;
+   const department = isHr
+      ? ((params.get('department') ?? undefined) as Req['department'] | undefined)
+      : undefined;
+   const cal = useQuery(
+      trpc.leave.calendar.queryOptions({ month, department }, { placeholderData: keepPreviousData }),
+   );
+   return (
+      <div className='flex flex-col gap-4'>
+         <div className='flex flex-wrap items-center justify-between gap-3'>
+            <div className='flex items-center gap-2'>
+               <Button
+                  variant='outline'
+                  size='icon'
+                  className='rounded-full'
+                  onClick={() => setParams({ month: shiftMonth(month, -1) })}
+                  aria-label='Previous month'
+               >
+                  <ChevronLeft />
+               </Button>
+               <h2 className='min-w-44 text-center text-lg font-bold'>{monthName(month)}</h2>
+               <Button
+                  variant='outline'
+                  size='icon'
+                  className='rounded-full'
+                  onClick={() => setParams({ month: shiftMonth(month, 1) })}
+                  aria-label='Next month'
+               >
+                  <ChevronRight />
+               </Button>
+               {month !== thisMonth && (
+                  <Button variant='ghost' className='rounded-full' onClick={() => setParams({ month: null })}>
+                     This month
+                  </Button>
+               )}
+            </div>
+            {isHr && (
+               <Select
+                  value={department ?? 'all'}
+                  items={[
+                     { value: 'all', label: 'All departments' },
+                     ...DEPARTMENTS.map(([v, l]) => ({ value: v, label: l })),
+                  ]}
+                  onValueChange={(v) => setParams({ department: v === 'all' ? null : v })}
+               >
+                  <SelectTrigger className='h-10 w-48 rounded-full bg-card'>
+                     <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                     <SelectItem value='all'>All departments</SelectItem>
+                     {DEPARTMENTS.map(([v, l]) => (
+                        <SelectItem key={v} value={v}>
+                           {l}
+                        </SelectItem>
+                     ))}
+                  </SelectContent>
+               </Select>
+            )}
+         </div>
+         {!cal.data ? (
+            <Skeleton className='h-72 rounded-2xl' />
+         ) : cal.data.people.length === 0 ? (
+            <Empty className='rounded-2xl bg-card py-12 shadow-soft'>
+               <EmptyHeader>
+                  <EmptyTitle>Nobody is off in {monthName(month)}</EmptyTitle>
+                  <EmptyDescription>
+                     {cal.data.scope === 'team'
+                        ? 'Approved and pending leave of your team shows up here.'
+                        : 'Approved and pending leave shows up here.'}
+                  </EmptyDescription>
+               </EmptyHeader>
+            </Empty>
+         ) : (
+            <Card
+               className={cn(
+                  'gap-0 rounded-2xl p-4 shadow-soft ring-border transition-opacity',
+                  cal.isFetching && 'opacity-70',
+               )}
+            >
+               <TeamLeaveCalendar data={cal.data} />
+            </Card>
+         )}
+      </div>
+   );
+}
+
 export function LeaveView({
    canApprove,
    isHr,
    hasProfile,
+   today,
 }: {
    canApprove: boolean;
    isHr: boolean;
    hasProfile: boolean;
+   /** Company-local date (YYYY-MM-DD). */
+   today: string;
 }) {
    const trpc = useTRPC();
    const [params, setParams] = useUrlState();
    const [applying, setApplying] = useState(false);
    const pending = useQuery({ ...trpc.leave.pendingCount.queryOptions(), enabled: canApprove });
-   const requested = params.get('tab') as Scope | null;
-   const tab: Scope =
+   const requested = params.get('tab') as Tab | null;
+   const tab: Tab =
       requested === 'approvals' && canApprove
          ? 'approvals'
          : requested === 'all' && isHr
            ? 'all'
-           : hasProfile
-             ? 'mine'
-             : canApprove
-               ? 'approvals'
-               : 'mine';
+           : requested === 'calendar' && (hasProfile || isHr)
+             ? 'calendar'
+             : hasProfile
+               ? 'mine'
+               : canApprove
+                 ? 'approvals'
+                 : 'mine';
 
    return (
       <div className='flex flex-col gap-6'>
@@ -657,7 +783,13 @@ export function LeaveView({
          <Tabs
             value={tab}
             onValueChange={(v) =>
-               setParams({ tab: v === 'mine' ? null : String(v), page: null, status: null })
+               setParams({
+                  tab: v === 'mine' ? null : String(v),
+                  page: null,
+                  status: null,
+                  month: null,
+                  department: null,
+               })
             }
          >
             <TabsList>
@@ -673,9 +805,14 @@ export function LeaveView({
                   </TabsTrigger>
                )}
                {isHr && <TabsTrigger value='all'>All leave</TabsTrigger>}
+               {(hasProfile || isHr) && <TabsTrigger value='calendar'>Team calendar</TabsTrigger>}
             </TabsList>
          </Tabs>
-         <Requests key={tab} scope={tab} />
+         {tab === 'calendar' ? (
+            <TeamCalendar isHr={isHr} today={today} />
+         ) : (
+            <Requests key={tab} scope={tab} />
+         )}
          <ApplySheet open={applying} onOpenChange={setApplying} />
       </div>
    );

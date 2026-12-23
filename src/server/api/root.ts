@@ -1,8 +1,11 @@
 import type { inferRouterInputs, inferRouterOutputs } from '@trpc/server';
 import { attendanceRouter } from './routers/attendance';
+import { correctionRouter } from './routers/correction';
 import { employeeRouter } from './routers/employee';
 import { leaveRouter } from './routers/leave';
+import { notificationRouter } from './routers/notification';
 import { recordsRouter } from './routers/records';
+import { reportRouter } from './routers/report';
 import { settingsRouter } from './routers/settings';
 import { createCallerFactory, createTRPCRouter } from './trpc';
 
@@ -12,6 +15,9 @@ export const appRouter = createTRPCRouter({
    attendance: attendanceRouter,
    leave: leaveRouter,
    settings: settingsRouter,
+   correction: correctionRouter,
+   notification: notificationRouter,
+   report: reportRouter,
 });
 
 export type AppRouter = typeof appRouter;

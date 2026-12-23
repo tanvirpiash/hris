@@ -1,6 +1,8 @@
 import type { Metadata } from 'next';
 import { count, eq } from 'drizzle-orm';
 import { Suspense } from 'react';
+import { localDate } from '@/lib/calendar';
+import { loadRules } from '@/server/workforce/data';
 import { db } from '@/server/db';
 import { employee } from '@/server/db/schema';
 import { getViewer } from '../_lib';
@@ -20,6 +22,7 @@ export default async function LeavePage() {
             canApprove={viewer.isHr || reports > 0}
             isHr={viewer.isHr}
             hasProfile={!!viewer.employeeId}
+            today={localDate(new Date(), (await loadRules()).timezone)}
          />
       </Suspense>
    );
