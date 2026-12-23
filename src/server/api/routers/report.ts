@@ -13,6 +13,6 @@ export const monthInput = z.object({
 export const reportRouter = createTRPCRouter({
    monthly: viewerProcedure.input(monthInput).query(({ ctx, input }) => {
       assertHr(ctx.viewer, 'Reports are for HR.');
-      return monthlyReport(input);
+      return monthlyReport({ ...input, orgId: ctx.viewer.orgId });
    }),
 });

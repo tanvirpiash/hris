@@ -2,8 +2,11 @@
 
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Check, ChevronLeft, ChevronRight, Loader2, Plus, X } from 'lucide-react';
+import { zodResolver } from '@hookform/resolvers/zod';
 import { useState } from 'react';
+import { useForm } from 'react-hook-form';
 import { toast } from 'sonner';
+import { z } from 'zod';
 import { PersonAvatar } from '@/components/people/person-avatar';
 import { formatDate } from '@/components/profile/value';
 import { Badge } from '@/components/ui/badge';
@@ -18,8 +21,8 @@ import {
    DialogTitle,
 } from '@/components/ui/dialog';
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from '@/components/ui/empty';
+import { Form, FormControl, FormField, FormItem, FormLabel, FormMessage } from '@/components/ui/form';
 import { DatePicker, MonthPicker } from '@/components/ui/date-picker';
-import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import {
    Sheet,
@@ -110,34 +113,51 @@ function Balances() {
    );
 }
 
+/** Label look of the plain `Label` (FormLabel defaults to small muted text); red on error. */
+const labelClass = 'text-sm leading-none font-medium text-foreground data-[error=true]:text-destructive';
+
+const applySchema = z
+   .object({
+      leaveTypeId: z.string().min(1, 'Choose a leave type'),
+      startDate: z.string().min(1, 'Pick the first day'),
+      endDate: z.string().min(1, 'Pick the last day'),
+      halfDay: z.boolean(),
+      reason: z.string().trim().min(3, 'Tell your manager why (a few words is enough)').max(500),
+   })
+   .refine((v) => !v.startDate || !v.endDate || v.endDate >= v.startDate, {
+      message: 'The end date is before the start date',
+      path: ['endDate'],
+   });
+type ApplyValues = z.infer<typeof applySchema>;
+const emptyApply: ApplyValues = { leaveTypeId: '', startDate: '', endDate: '', halfDay: false, reason: '' };
+
 function ApplySheet({ open, onOpenChange }: { open: boolean; onOpenChange: (o: boolean) => void }) {
    const trpc = useTRPC();
    const refresh = useRefresh();
    const types = useQuery(trpc.leave.balances.queryOptions({}));
-   const [form, setForm] = useState({
-      leaveTypeId: '',
-      startDate: '',
-      endDate: '',
-      halfDay: false,
-      reason: '',
-   });
-   const set = (patch: Partial<typeof form>) => setForm((f) => ({ ...f, ...patch }));
+   const form = useForm<ApplyValues>({ resolver: zodResolver(applySchema), defaultValues: emptyApply });
+   const [leaveTypeId, startDate, endDate, halfDay] = form.watch([
+      'leaveTypeId',
+      'startDate',
+      'endDate',
+      'halfDay',
+   ]);
    const preview = useQuery(
       trpc.leave.preview.queryOptions(
          {
-            leaveTypeId: form.leaveTypeId ? Number(form.leaveTypeId) : undefined,
-            startDate: form.startDate || undefined,
-            endDate: form.endDate || undefined,
-            halfDay: form.halfDay,
+            leaveTypeId: leaveTypeId ? Number(leaveTypeId) : undefined,
+            startDate: startDate || undefined,
+            endDate: endDate || undefined,
+            halfDay,
          },
-         { enabled: open && !!form.startDate && !!form.endDate, placeholderData: keepPreviousData },
+         { enabled: open && !!startDate && !!endDate, placeholderData: keepPreviousData },
       ),
    );
    const overlaps = useQuery(
       trpc.leave.overlaps.queryOptions(
-         { from: form.startDate, to: form.endDate },
+         { from: startDate, to: endDate },
          {
-            enabled: open && !!form.startDate && !!form.endDate && form.endDate >= form.startDate,
+            enabled: open && !!startDate && !!endDate && endDate >= startDate,
             placeholderData: keepPreviousData,
          },
       ),
@@ -148,12 +168,12 @@ function ApplySheet({ open, onOpenChange }: { open: boolean; onOpenChange: (o: b
             toast.success(`Leave requested (${dayText(r.days)}). Your manager will be notified.`);
             void refresh();
             onOpenChange(false);
-            setForm({ leaveTypeId: '', startDate: '', endDate: '', halfDay: false, reason: '' });
+            form.reset(emptyApply);
          },
          onError: (e) => toast.error(e.message),
       }),
    );
-   const single = form.startDate && form.startDate === form.endDate;
+   const single = !!startDate && startDate === endDate;
    const p = preview.data;
    const over = p && p.remaining !== null && p.days > p.remaining;
    const items = (types.data?.balances ?? []).map((b) => ({ value: String(b.id), label: b.name }));
@@ -165,116 +185,158 @@ function ApplySheet({ open, onOpenChange }: { open: boolean; onOpenChange: (o: b
                <SheetTitle className='text-lg font-bold'>Apply for leave</SheetTitle>
                <SheetDescription>Weekends and holidays aren’t counted.</SheetDescription>
             </SheetHeader>
-            <form
-               id='apply-leave'
-               className='flex flex-1 flex-col gap-5 overflow-y-auto px-6 py-6'
-               onSubmit={(e) => {
-                  e.preventDefault();
-                  if (!form.leaveTypeId || !form.startDate || !form.endDate) {
-                     toast.error('Choose a leave type and the dates.');
-                     return;
-                  }
-                  apply.mutate({
-                     ...form,
-                     leaveTypeId: Number(form.leaveTypeId),
-                     halfDay: !!single && form.halfDay,
-                  });
-               }}
-            >
-               <div className='flex flex-col gap-1.5'>
-                  <Label>Leave type</Label>
-                  <Select
-                     value={form.leaveTypeId}
-                     items={items}
-                     onValueChange={(v) => set({ leaveTypeId: v })}
-                  >
-                     <SelectTrigger className='w-full'>
-                        <SelectValue placeholder='Choose…' />
-                     </SelectTrigger>
-                     <SelectContent>
-                        {(types.data?.balances ?? []).map((b) => (
-                           <SelectItem key={b.id} value={String(b.id)}>
-                              {b.name}
-                              <span className='ml-1 text-muted-foreground'>
-                                 · {b.remaining === null ? 'no limit' : `${b.remaining} left`}
-                              </span>
-                           </SelectItem>
-                        ))}
-                     </SelectContent>
-                  </Select>
-               </div>
-               <div className='grid grid-cols-2 gap-4'>
-                  <div className='flex flex-col gap-1.5'>
-                     <Label htmlFor='leave-start'>From</Label>
-                     <DatePicker
-                        id='leave-start'
-                        value={form.startDate}
-                        onChange={(v) =>
-                           set({
-                              startDate: v,
-                              endDate: form.endDate && form.endDate >= v ? form.endDate : v,
-                           })
-                        }
-                     />
-                  </div>
-                  <div className='flex flex-col gap-1.5'>
-                     <Label htmlFor='leave-end'>To</Label>
-                     <DatePicker
-                        id='leave-end'
-                        min={form.startDate || undefined}
-                        value={form.endDate}
-                        onChange={(v) => set({ endDate: v })}
-                     />
-                  </div>
-               </div>
-               {single && (
-                  <div className='flex items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-sm font-medium'>
-                     <Label htmlFor='leave-half-day'>Half day</Label>
-                     <Switch
-                        id='leave-half-day'
-                        checked={form.halfDay}
-                        onCheckedChange={(v) => set({ halfDay: v })}
-                     />
-                  </div>
-               )}
-               {p && form.startDate && form.endDate && (
-                  <div
-                     className={cn(
-                        'rounded-xl px-4 py-3 text-sm',
-                        over ? 'bg-destructive/10 text-destructive' : 'bg-accent text-accent-foreground',
+            <Form {...form}>
+               <form
+                  id='apply-leave'
+                  className='flex flex-1 flex-col gap-5 overflow-y-auto px-6 py-6'
+                  onSubmit={form.handleSubmit((v) =>
+                     apply.mutate({ ...v, leaveTypeId: Number(v.leaveTypeId), halfDay: single && v.halfDay }),
+                  )}
+               >
+                  <FormField
+                     control={form.control}
+                     name='leaveTypeId'
+                     render={({ field }) => (
+                        <FormItem className='gap-1.5'>
+                           <FormLabel className={labelClass}>Leave type</FormLabel>
+                           <Select value={field.value} items={items} onValueChange={field.onChange}>
+                              <FormControl>
+                                 <SelectTrigger className='w-full'>
+                                    <SelectValue placeholder='Choose…' />
+                                 </SelectTrigger>
+                              </FormControl>
+                              <SelectContent>
+                                 {(types.data?.balances ?? []).map((b) => (
+                                    <SelectItem key={b.id} value={String(b.id)}>
+                                       {b.name}
+                                       <span className='ml-1 text-muted-foreground'>
+                                          · {b.remaining === null ? 'no limit' : `${b.remaining} left`}
+                                       </span>
+                                    </SelectItem>
+                                 ))}
+                              </SelectContent>
+                           </Select>
+                           <FormMessage />
+                        </FormItem>
                      )}
-                  >
-                     <p className='font-semibold'>
-                        {p.days === 0
-                           ? 'Those dates are all weekends or holidays.'
-                           : `${dayText(p.days)} of leave`}
-                     </p>
-                     {p.remaining !== null && p.days > 0 && (
-                        <p>
-                           {over
-                              ? `Only ${p.remaining} left this year.`
-                              : `${p.remaining - p.days} left after this.`}
-                        </p>
-                     )}
-                     {(p.holidays ?? []).length > 0 && (
-                        <p className='mt-1 text-xs opacity-80'>
-                           Includes {(p.holidays ?? []).map((h) => h.name).join(', ')} (not counted).
-                        </p>
-                     )}
-                  </div>
-               )}
-               {form.startDate && form.endDate && <OverlapList items={overlaps.data ?? []} />}
-               <div className='flex flex-col gap-1.5'>
-                  <Label htmlFor='leave-reason'>Reason</Label>
-                  <Textarea
-                     id='leave-reason'
-                     rows={3}
-                     value={form.reason}
-                     onChange={(e) => set({ reason: e.target.value })}
-                     placeholder='A few words for your manager'
                   />
-               </div>
-            </form>
+                  <div className='grid grid-cols-2 gap-4'>
+                     <FormField
+                        control={form.control}
+                        name='startDate'
+                        render={({ field, fieldState }) => (
+                           <FormItem className='gap-1.5'>
+                              <FormLabel className={labelClass} htmlFor='leave-start'>
+                                 From
+                              </FormLabel>
+                              <DatePicker
+                                 id='leave-start'
+                                 value={field.value}
+                                 invalid={!!fieldState.error}
+                                 onBlur={field.onBlur}
+                                 onChange={(v) => {
+                                    field.onChange(v);
+                                    // Moving the start past the end moves the end along.
+                                    const end = form.getValues('endDate');
+                                    if (!end || end < v) {
+                                       form.setValue('endDate', v, {
+                                          shouldValidate: form.formState.isSubmitted,
+                                       });
+                                    }
+                                 }}
+                              />
+                              <FormMessage />
+                           </FormItem>
+                        )}
+                     />
+                     <FormField
+                        control={form.control}
+                        name='endDate'
+                        render={({ field, fieldState }) => (
+                           <FormItem className='gap-1.5'>
+                              <FormLabel className={labelClass} htmlFor='leave-end'>
+                                 To
+                              </FormLabel>
+                              <DatePicker
+                                 id='leave-end'
+                                 min={startDate || undefined}
+                                 value={field.value}
+                                 invalid={!!fieldState.error}
+                                 onBlur={field.onBlur}
+                                 onChange={field.onChange}
+                              />
+                              <FormMessage />
+                           </FormItem>
+                        )}
+                     />
+                  </div>
+                  {single && (
+                     <FormField
+                        control={form.control}
+                        name='halfDay'
+                        render={({ field }) => (
+                           <FormItem className='flex-row items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-sm font-medium'>
+                              <FormLabel className={labelClass} htmlFor='leave-half-day'>
+                                 Half day
+                              </FormLabel>
+                              <Switch
+                                 id='leave-half-day'
+                                 checked={field.value}
+                                 onCheckedChange={field.onChange}
+                              />
+                           </FormItem>
+                        )}
+                     />
+                  )}
+                  {p && startDate && endDate && (
+                     <div
+                        className={cn(
+                           'rounded-xl px-4 py-3 text-sm',
+                           over ? 'bg-destructive/10 text-destructive' : 'bg-accent text-accent-foreground',
+                        )}
+                     >
+                        <p className='font-semibold'>
+                           {p.days === 0
+                              ? 'Those dates are all weekends or holidays.'
+                              : `${dayText(p.days)} of leave`}
+                        </p>
+                        {p.remaining !== null && p.days > 0 && (
+                           <p>
+                              {over
+                                 ? `Only ${p.remaining} left this year.`
+                                 : `${p.remaining - p.days} left after this.`}
+                           </p>
+                        )}
+                        {(p.holidays ?? []).length > 0 && (
+                           <p className='mt-1 text-xs opacity-80'>
+                              Includes {(p.holidays ?? []).map((h) => h.name).join(', ')} (not counted).
+                           </p>
+                        )}
+                     </div>
+                  )}
+                  {startDate && endDate && <OverlapList items={overlaps.data ?? []} />}
+                  <FormField
+                     control={form.control}
+                     name='reason'
+                     render={({ field }) => (
+                        <FormItem className='gap-1.5'>
+                           <FormLabel className={labelClass} htmlFor='leave-reason'>
+                              Reason
+                           </FormLabel>
+                           <FormControl>
+                              <Textarea
+                                 id='leave-reason'
+                                 rows={3}
+                                 placeholder='A few words for your manager'
+                                 {...field}
+                              />
+                           </FormControl>
+                           <FormMessage />
+                        </FormItem>
+                     )}
+                  />
+               </form>
+            </Form>
             <SheetFooter className='flex-row justify-end gap-2 border-t px-6 py-4'>
                <Button variant='outline' onClick={() => onOpenChange(false)}>
                   Cancel
@@ -289,6 +351,9 @@ function ApplySheet({ open, onOpenChange }: { open: boolean; onOpenChange: (o: b
    );
 }
 
+const decideSchema = z.object({ note: z.string().trim().max(500) });
+type DecideValues = z.infer<typeof decideSchema>;
+
 function DecideDialog({
    req,
    decision,
@@ -300,7 +365,7 @@ function DecideDialog({
 }) {
    const trpc = useTRPC();
    const refresh = useRefresh();
-   const [note, setNote] = useState('');
+   const form = useForm<DecideValues>({ resolver: zodResolver(decideSchema), defaultValues: { note: '' } });
    const overlaps = useQuery(
       trpc.leave.overlaps.queryOptions(
          { employeeId: req?.employeeId, from: req?.startDate ?? '', to: req?.endDate ?? '' },
@@ -312,7 +377,7 @@ function DecideDialog({
          onSuccess: () => {
             toast.success(decision === 'approved' ? 'Leave approved' : 'Leave rejected');
             void refresh();
-            setNote('');
+            form.reset({ note: '' });
             onClose();
          },
          onError: (e) => toast.error(e.message),
@@ -330,26 +395,44 @@ function DecideDialog({
                </DialogDescription>
             </DialogHeader>
             {req && <OverlapList items={overlaps.data ?? []} />}
-            <div className='flex flex-col gap-1.5'>
-               <Label htmlFor='decision-note'>
-                  Note {decision === 'rejected' ? '(recommended)' : '(optional)'}
-               </Label>
-               <Textarea
-                  id='decision-note'
-                  rows={3}
-                  value={note}
-                  onChange={(e) => setNote(e.target.value)}
-                  placeholder={decision === 'rejected' ? 'Let them know why' : 'Enjoy!'}
-               />
-            </div>
+            <Form {...form}>
+               <form
+                  id='decide-leave'
+                  onSubmit={form.handleSubmit(
+                     (v) => req && decide.mutate({ id: req.id, decision, note: v.note || undefined }),
+                  )}
+               >
+                  <FormField
+                     control={form.control}
+                     name='note'
+                     render={({ field }) => (
+                        <FormItem className='gap-1.5'>
+                           <FormLabel className={labelClass} htmlFor='decision-note'>
+                              Note {decision === 'rejected' ? '(recommended)' : '(optional)'}
+                           </FormLabel>
+                           <FormControl>
+                              <Textarea
+                                 id='decision-note'
+                                 rows={3}
+                                 placeholder={decision === 'rejected' ? 'Let them know why' : 'Enjoy!'}
+                                 {...field}
+                              />
+                           </FormControl>
+                           <FormMessage />
+                        </FormItem>
+                     )}
+                  />
+               </form>
+            </Form>
             <DialogFooter>
                <Button variant='outline' onClick={onClose}>
                   Back
                </Button>
                <Button
+                  type='submit'
+                  form='decide-leave'
                   variant={decision === 'rejected' ? 'destructive' : 'default'}
                   disabled={decide.isPending}
-                  onClick={() => req && decide.mutate({ id: req.id, decision, note: note || undefined })}
                >
                   {decision === 'approved' ? 'Approve' : 'Reject'}
                </Button>

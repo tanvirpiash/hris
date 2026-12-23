@@ -148,8 +148,31 @@ const split = (gross: number) => {
 /** Rough monthly TDS for the demo: 10% of what's above 50,000. */
 const taxOn = (gross: number) => Math.max(0, Math.round(((gross - 50_000) * 0.1) / 100) * 100);
 
+/**
+ * What every new company starts with: default work rules, the standard leave types and this and
+ * next year's public holidays (Bangladesh). HR can change all of it in Settings.
+ */
+export async function setupCompanyDefaults(db: Db, orgId: number, now = new Date()) {
+   const rules = DEFAULT_RULES;
+   const year = Number(localDate(now, rules.timezone).slice(0, 4));
+   await db
+      .insert(orgSetting)
+      .values({ organizationId: orgId, ...rules })
+      .onConflictDoNothing();
+   const types = await db
+      .insert(leaveType)
+      .values(LEAVE_TYPES.map((t) => ({ ...t, organizationId: orgId })))
+      .returning();
+   const holidayRows = [year, year + 1].flatMap((y) =>
+      (HOLIDAYS[y] ?? []).map(([md, name]) => ({ organizationId: orgId, date: `${y}-${md}`, name })),
+   );
+   if (holidayRows.length) await db.insert(holiday).values(holidayRows).onConflictDoNothing();
+   return { types, holidays: holidayRows };
+}
+
 export async function seedWorkforce(
    db: Db,
+   orgId: number,
    demoAccounts: { hrEmployeeId: number; staffEmployeeId: number },
    now = new Date(),
 ) {
@@ -158,19 +181,11 @@ export async function seedWorkforce(
    const today = localDate(now, rules.timezone);
    const year = Number(today.slice(0, 4));
 
-   await db
-      .insert(orgSetting)
-      .values({ id: 1, ...rules })
-      .onConflictDoNothing();
+   const defaults = await setupCompanyDefaults(db, orgId, now);
    // The demo company charges 5% a year on salary loans (the default for a new company is 0%).
-   await db.update(orgSetting).set({ loanInterestPercent: 5 }).where(eq(orgSetting.id, 1));
-   const types = await db.insert(leaveType).values(LEAVE_TYPES).returning();
-   const typeId = Object.fromEntries(types.map((t) => [t.code, t.id])) as Record<string, number>;
-
-   const holidayRows = [year, year + 1].flatMap((y) =>
-      (HOLIDAYS[y] ?? []).map(([md, name]) => ({ date: `${y}-${md}`, name })),
-   );
-   if (holidayRows.length) await db.insert(holiday).values(holidayRows).onConflictDoNothing();
+   await db.update(orgSetting).set({ loanInterestPercent: 5 }).where(eq(orgSetting.organizationId, orgId));
+   const typeId = Object.fromEntries(defaults.types.map((t) => [t.code, t.id])) as Record<string, number>;
+   const holidayRows = defaults.holidays;
    const holidays = new Set(holidayRows.map((h) => h.date));
 
    const people = await db
@@ -181,7 +196,8 @@ export async function seedWorkforce(
          status: employee.status,
          designation: employee.designation,
       })
-      .from(employee);
+      .from(employee)
+      .where(eq(employee.organizationId, orgId));
 
    // --- Leave: past approved history this year, some rejected, some upcoming pending requests.
    const requests: (typeof leaveRequest.$inferInsert)[] = [];
@@ -329,6 +345,7 @@ export async function seedWorkforce(
          await db.insert(notification).values([
             {
                userId: hr.userId,
+               organizationId: orgId,
                kind: 'correction_requested',
                title: `${staffName} asked to fix their attendance`,
                body: `${dateLabel(toFix)}: ${hhmm(inAt)} – ${hhmm(outAt)}. “Stayed late for the release…”`,
@@ -339,6 +356,7 @@ export async function seedWorkforce(
                ? [
                     {
                        userId: hr.userId,
+                       organizationId: orgId,
                        kind: 'leave_requested',
                        title: `${staffName} asked for annual leave`,
                        body: `${dateLabel(pendingLeave.startDate!)} – ${dateLabel(pendingLeave.endDate!)} · ${pendingLeave.days} days. “${pendingLeave.reason}”`,
@@ -353,6 +371,7 @@ export async function seedWorkforce(
       if (staff.userId && decided) {
          await db.insert(notification).values({
             userId: staff.userId,
+            organizationId: orgId,
             kind: 'leave_decided',
             title: 'Your leave was approved',
             body: `${dateLabel(decided.startDate!)} – ${dateLabel(decided.endDate!)}`,
@@ -458,6 +477,7 @@ export async function seedWorkforce(
       if (hr?.userId && who) {
          await db.insert(notification).values({
             userId: hr.userId,
+            organizationId: orgId,
             kind: 'loan_requested',
             title: `${who.first} ${who.last} asked for a salary loan`,
             body: 'BDT 40,000 over 4 months (+ BDT 667 interest at 5% a year). “Medical treatment for my father”',
@@ -528,6 +548,7 @@ export async function seedWorkforce(
       if (hr?.userId && who) {
          await db.insert(notification).values({
             userId: hr.userId,
+            organizationId: orgId,
             kind: 'loan_requested',
             title: `${who.first} ${who.last} asked for a salary advance`,
             body: `30% of salary (BDT ${amount.toLocaleString('en-IN')}). “Urgent house repair after the storm”`,

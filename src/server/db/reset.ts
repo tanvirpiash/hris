@@ -1,49 +1,72 @@
 /**
- * Demo reset: wipes every table and every uploaded file (photos, attachments, documents), then
- * reloads the demo company from `seed.ts`. Used by the nightly Vercel Cron job
- * (`/api/cron/reset-demo`, see vercel.json) and runnable by hand:
+ * Demo reset: deletes the DEMO company (its people, records, payroll, … and uploaded files) and
+ * the demo sign-in accounts, then reloads it from `seed.ts`. Other companies are never touched.
+ * Used by the nightly Vercel Cron job (`/api/cron/reset-demo`, see vercel.json), by every deploy
+ * (`vercel-build` → `db:fresh`) and by hand:
  *
  *   bun run db:reset
  */
-import { getTableName, is, sql } from 'drizzle-orm';
-import { PgTable } from 'drizzle-orm/pg-core';
+import { and, eq, inArray, notInArray } from 'drizzle-orm';
 import { closeDb, db } from './index';
-import * as schema from './schema';
+import { employee, member, organization, user } from './schema';
 import { seed } from './seed';
 import { deletePrefix } from '../lib/storage';
 
 export { demoEnabled as demoResetEnabled } from '../demo';
 
-/** Every table in the app schema (auth + app), so new tables are reset automatically. */
-function allTables() {
-   return Object.values(schema as Record<string, unknown>)
-      .filter((value): value is PgTable => is(value, PgTable))
-      .map((table) => getTableName(table));
-}
-
-export async function resetDatabase() {
+export async function resetDemoCompany() {
    const started = Date.now();
-   const tables = allTables();
-   const list = sql.join(
-      tables.map((name) => sql.identifier(name)),
-      sql`, `,
-   );
+   const demos = (
+      await db.select({ id: organization.id }).from(organization).where(eq(organization.isDemo, true))
+   ).map((o) => o.id);
 
-   // 1. Wipe everything (rows and uploaded files) and restart ids.
-   await db.execute(sql`truncate table ${list} restart identity cascade`);
-   await deletePrefix('employees/').catch((err: unknown) =>
-      console.warn('[reset] file cleanup failed:', err),
-   );
+   if (demos.length) {
+      // 1. Uploaded files of the demo company's employees (keys are `employees/<id>/…`).
+      const people = await db
+         .select({ id: employee.id })
+         .from(employee)
+         .where(inArray(employee.organizationId, demos));
+      await Promise.all(
+         people.map((p) =>
+            deletePrefix(`employees/${p.id}/`).catch((err: unknown) =>
+               console.warn(`[reset] file cleanup failed for employee ${p.id}:`, err),
+            ),
+         ),
+      );
 
-   // 2. Reload the default demo data set.
+      // 2. Demo sign-in accounts: members of the demo company who belong to no other company.
+      //    The platform admin is never deleted.
+      const demoUsers = (
+         await db.select({ id: member.userId }).from(member).where(inArray(member.organizationId, demos))
+      ).map((m) => m.id);
+      const alsoElsewhere = demoUsers.length
+         ? (
+              await db
+                 .select({ id: member.userId })
+                 .from(member)
+                 .where(and(inArray(member.userId, demoUsers), notInArray(member.organizationId, demos)))
+           ).map((m) => m.id)
+         : [];
+      const removable = demoUsers.filter((id) => !alsoElsewhere.includes(id));
+      const superAdmin = process.env.SUPERADMIN_USERNAME ?? 'superadmin';
+      if (removable.length) {
+         await db
+            .delete(user)
+            .where(and(inArray(user.id, removable), notInArray(user.username, [superAdmin])));
+      }
+
+      // 3. The company itself: everything company-level cascades from it.
+      await db.delete(organization).where(inArray(organization.id, demos));
+   }
+
+   // 4. Reload the demo company (and the platform admin if missing).
    await seed({ quiet: true });
-
-   return { tables: tables.length, ms: Date.now() - started };
+   return { companies: demos.length, ms: Date.now() - started };
 }
 
 if (import.meta.main) {
-   resetDatabase()
-      .then((r) => console.log(`✅ Reset ${r.tables} tables and reseeded in ${r.ms} ms`))
+   resetDemoCompany()
+      .then((r) => console.log(`✅ Reset the demo company and reseeded it in ${r.ms} ms`))
       .finally(closeDb)
       .then(() => process.exit(0))
       .catch((err: unknown) => {

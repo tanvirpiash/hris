@@ -16,7 +16,7 @@ import {
    totals,
 } from '@/server/payroll/engine';
 import { DEFAULT_RULES, loadRules } from '@/server/workforce/data';
-import { assertHr, ownEmployeeId } from '../access';
+import { assertHr, assertSameOrg, inOrg, ownEmployeeId } from '../access';
 import { createTRPCRouter, viewerProcedure } from '../trpc';
 
 const id = z.number().int().positive();
@@ -37,7 +37,7 @@ export const payrollRouter = createTRPCRouter({
 
    settings: viewerProcedure.query(async ({ ctx }) => {
       assertHr(ctx.viewer, 'Payroll settings are for HR.');
-      return loadPayrollSettings();
+      return loadPayrollSettings(ctx.viewer.orgId);
    }),
 
    updateSettings: viewerProcedure
@@ -67,8 +67,8 @@ export const payrollRouter = createTRPCRouter({
          };
          await db
             .insert(orgSetting)
-            .values({ id: 1, ...DEFAULT_RULES, ...set })
-            .onConflictDoUpdate({ target: orgSetting.id, set });
+            .values({ organizationId: ctx.viewer.orgId, ...DEFAULT_RULES, ...set })
+            .onConflictDoUpdate({ target: orgSetting.organizationId, set });
          return { ok: true };
       }),
 
@@ -77,7 +77,7 @@ export const payrollRouter = createTRPCRouter({
    /** Everyone current, with the salary in force today (null = not set up yet). */
    salaries: viewerProcedure.query(async ({ ctx }) => {
       assertHr(ctx.viewer, 'Salaries are for HR.');
-      const rules = await loadRules();
+      const rules = await loadRules(ctx.viewer.orgId);
       const today = localDate(new Date(), rules.timezone);
       const [people, current] = await Promise.all([
          db
@@ -90,9 +90,9 @@ export const payrollRouter = createTRPCRouter({
                joiningDate: employee.joiningDate,
             })
             .from(employee)
-            .where(ne(employee.status, 'resigned'))
+            .where(and(inOrg(ctx.viewer), ne(employee.status, 'resigned')))
             .orderBy(asc(employee.employeeCode)),
-         salariesOn(today),
+         salariesOn(ctx.viewer.orgId, today),
       ]);
       return people.map((p) => {
          const s = current.get(p.id) ?? null;
@@ -103,6 +103,7 @@ export const payrollRouter = createTRPCRouter({
    /** One employee's salary history, newest first (including future changes). */
    salaryHistory: viewerProcedure.input(z.object({ employeeId: id })).query(async ({ ctx, input }) => {
       assertHr(ctx.viewer, 'Salaries are for HR.');
+      await assertSameOrg(ctx.viewer, input.employeeId);
       return db
          .select()
          .from(salaryStructure)
@@ -127,6 +128,7 @@ export const payrollRouter = createTRPCRouter({
       )
       .mutation(async ({ ctx, input }) => {
          assertHr(ctx.viewer, 'Only HR can change salaries.');
+         await assertSameOrg(ctx.viewer, input.employeeId);
          const { employeeId, effectiveFrom, note, ...amounts } = input;
          if (amounts.monthlyTax > grossOf(amounts)) {
             throw new TRPCError({
@@ -138,7 +140,7 @@ export const payrollRouter = createTRPCRouter({
          const [lastLocked] = await db
             .select({ month: payrollRun.month })
             .from(payrollRun)
-            .where(eq(payrollRun.status, 'finalized'))
+            .where(and(eq(payrollRun.organizationId, ctx.viewer.orgId), eq(payrollRun.status, 'finalized')))
             .orderBy(desc(payrollRun.month))
             .limit(1);
          if (lastLocked && effectiveFrom.slice(0, 7) <= lastLocked.month) {
@@ -159,13 +161,21 @@ export const payrollRouter = createTRPCRouter({
 
    removeSalary: viewerProcedure.input(z.object({ id })).mutation(async ({ ctx, input }) => {
       assertHr(ctx.viewer, 'Only HR can change salaries.');
-      const [row] = await db.select().from(salaryStructure).where(eq(salaryStructure.id, input.id)).limit(1);
-      if (!row) throw new TRPCError({ code: 'NOT_FOUND', message: 'Salary not found' });
+      // Only a salary of someone in the viewer's company.
+      const [found] = await db
+         .select({ salary: salaryStructure })
+         .from(salaryStructure)
+         .innerJoin(employee, eq(employee.id, salaryStructure.employeeId))
+         .where(and(eq(salaryStructure.id, input.id), inOrg(ctx.viewer)))
+         .limit(1);
+      if (!found) throw new TRPCError({ code: 'NOT_FOUND', message: 'Salary not found' });
+      const row = found.salary;
       const [used] = await db
          .select({ n: count() })
          .from(payrollRun)
          .where(
             and(
+               eq(payrollRun.organizationId, ctx.viewer.orgId),
                eq(payrollRun.status, 'finalized'),
                sql`${payrollRun.month} >= ${row.effectiveFrom.slice(0, 7)}`,
             ),
@@ -176,7 +186,7 @@ export const payrollRouter = createTRPCRouter({
             message: 'A finalized payroll used this salary, so it stays in the history.',
          });
       }
-      await db.delete(salaryStructure).where(eq(salaryStructure.id, input.id));
+      await db.delete(salaryStructure).where(eq(salaryStructure.id, row.id));
       return { ok: true };
    }),
 
@@ -184,7 +194,7 @@ export const payrollRouter = createTRPCRouter({
 
    runs: viewerProcedure.query(async ({ ctx }) => {
       assertHr(ctx.viewer, 'Payroll is for HR.');
-      await ensureDemoPayroll();
+      await ensureDemoPayroll(ctx.viewer.orgId);
       return db
          .select({
             id: payrollRun.id,
@@ -198,6 +208,7 @@ export const payrollRouter = createTRPCRouter({
          })
          .from(payrollRun)
          .leftJoin(payslip, eq(payslip.runId, payrollRun.id))
+         .where(eq(payrollRun.organizationId, ctx.viewer.orgId))
          .groupBy(payrollRun.id)
          .orderBy(desc(payrollRun.month));
    }),
@@ -205,9 +216,13 @@ export const payrollRouter = createTRPCRouter({
    /** A month's run and payslips (null when it hasn't been generated yet). */
    run: viewerProcedure.input(z.object({ month })).query(async ({ ctx, input }) => {
       assertHr(ctx.viewer, 'Payroll is for HR.');
-      await ensureDemoPayroll();
-      const [run] = await db.select().from(payrollRun).where(eq(payrollRun.month, input.month)).limit(1);
-      const canFinalize = await monthIsOver(input.month);
+      await ensureDemoPayroll(ctx.viewer.orgId);
+      const [run] = await db
+         .select()
+         .from(payrollRun)
+         .where(and(eq(payrollRun.organizationId, ctx.viewer.orgId), eq(payrollRun.month, input.month)))
+         .limit(1);
+      const canFinalize = await monthIsOver(ctx.viewer.orgId, input.month);
       if (!run) return { run: null, slips: [], canFinalize };
       const slips = await db
          .select()
@@ -220,7 +235,7 @@ export const payrollRouter = createTRPCRouter({
    /** Create or recalculate the month's draft. Lists people skipped for having no salary. */
    generate: viewerProcedure.input(z.object({ month })).mutation(async ({ ctx, input }) => {
       assertHr(ctx.viewer, 'Only HR can run payroll.');
-      return generateRun(input.month);
+      return generateRun(ctx.viewer.orgId, input.month);
    }),
 
    /** HR's per-person adjustments on a draft. */
@@ -239,7 +254,7 @@ export const payrollRouter = createTRPCRouter({
             .select({ slip: payslip, status: payrollRun.status })
             .from(payslip)
             .innerJoin(payrollRun, eq(payrollRun.id, payslip.runId))
-            .where(eq(payslip.id, input.slipId))
+            .where(and(eq(payslip.id, input.slipId), eq(payrollRun.organizationId, ctx.viewer.orgId)))
             .limit(1);
          if (!row) throw new TRPCError({ code: 'NOT_FOUND', message: 'Payslip not found' });
          if (row.status !== 'draft') {
@@ -262,16 +277,17 @@ export const payrollRouter = createTRPCRouter({
          await db
             .update(payslip)
             .set({ ...adj, ...totals({ ...row.slip, ...adj }) })
-            .where(eq(payslip.id, input.slipId));
+            .where(eq(payslip.id, row.slip.id));
          return { ok: true };
       }),
 
    /** Lock the month and tell everyone on it that their payslip is ready. */
    finalize: viewerProcedure.input(z.object({ month })).mutation(async ({ ctx, input }) => {
       assertHr(ctx.viewer, 'Only HR can finalize payroll.');
-      const { employeeIds, repaid } = await finalizeRun(input.month, ctx.viewer.employeeId);
+      const { employeeIds, repaid } = await finalizeRun(ctx.viewer.orgId, input.month, ctx.viewer.employeeId);
       const users = await usersOfEmployees(employeeIds);
       await notify([...users.values()], {
+         orgId: ctx.viewer.orgId,
          kind: 'payslip_ready',
          title: `Your payslip for ${monthLabel(input.month)} is ready`,
          href: '/payroll',
@@ -280,6 +296,7 @@ export const payrollRouter = createTRPCRouter({
          const u = users.get(l.employeeId);
          if (u)
             await notify([u], {
+               orgId: ctx.viewer.orgId,
                kind: 'loan_repaid',
                title: `Your salary ${l.kind === 'advance' ? 'advance' : 'loan'} is fully repaid`,
                body: `BDT ${(l.amount + l.interest).toLocaleString('en-IN')}, ${l.kind === 'advance' ? 'recovered' : 'the last instalment was taken'} from your ${monthLabel(input.month)} pay.`,
@@ -294,7 +311,13 @@ export const payrollRouter = createTRPCRouter({
       assertHr(ctx.viewer, 'Only HR can run payroll.');
       const [gone] = await db
          .delete(payrollRun)
-         .where(and(eq(payrollRun.month, input.month), eq(payrollRun.status, 'draft')))
+         .where(
+            and(
+               eq(payrollRun.organizationId, ctx.viewer.orgId),
+               eq(payrollRun.month, input.month),
+               eq(payrollRun.status, 'draft'),
+            ),
+         )
          .returning({ id: payrollRun.id });
       if (!gone) throw new TRPCError({ code: 'BAD_REQUEST', message: 'Only a draft can be discarded.' });
       return { ok: true };
@@ -305,7 +328,7 @@ export const payrollRouter = createTRPCRouter({
    /** The viewer's own payslips from finalized payrolls, newest first. */
    mine: viewerProcedure.query(async ({ ctx }) => {
       const me = ownEmployeeId(ctx.viewer);
-      await ensureDemoPayroll();
+      await ensureDemoPayroll(ctx.viewer.orgId);
       return db
          .select({
             id: payslip.id,
@@ -317,7 +340,13 @@ export const payrollRouter = createTRPCRouter({
          })
          .from(payslip)
          .innerJoin(payrollRun, eq(payrollRun.id, payslip.runId))
-         .where(and(eq(payslip.employeeId, me), eq(payrollRun.status, 'finalized')))
+         .where(
+            and(
+               eq(payslip.employeeId, me),
+               eq(payrollRun.organizationId, ctx.viewer.orgId),
+               eq(payrollRun.status, 'finalized'),
+            ),
+         )
          .orderBy(desc(payrollRun.month));
    }),
 });

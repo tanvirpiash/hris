@@ -4,78 +4,107 @@
  *
  *   bun run db:seed
  */
-import { hashPassword } from 'better-auth/crypto';
-import { count, eq } from 'drizzle-orm';
+import { eq } from 'drizzle-orm';
 import { seedCompany } from '../demo-data/company';
 import { seedWorkforce } from '../demo-data/workforce';
+import { createUser } from '../accounts';
 import { closeDb, db } from './index';
 import * as s from './schema';
 
-const id = () => crypto.randomUUID().replaceAll('-', '');
-
-export async function createUser(u: {
-   name: string;
-   username: string;
-   email: string;
-   password: string;
-   role?: 'admin' | 'user';
-}) {
-   const userId = id();
-   await db.insert(s.user).values({
-      id: userId,
-      name: u.name,
-      email: u.email,
-      emailVerified: true,
-      username: u.username.toLowerCase(),
-      displayUsername: u.username,
-      role: u.role ?? 'user',
-   });
-   await db.insert(s.account).values({
-      id: id(),
-      accountId: userId,
-      providerId: 'credential',
-      userId,
-      password: await hashPassword(u.password),
-      updatedAt: new Date(),
-   });
-   return userId;
-}
-
-/** Gives an existing employee a sign-in account. */
-async function linkAccount(employeeId: number, username: string, password: string, role: 'admin' | 'user') {
+/**
+ * Gives an existing employee a sign-in account and makes it a member of their company. If the
+ * username already exists (a demo account that also belongs to another company survives the demo
+ * reset), that account is reused.
+ */
+async function linkAccount(employeeId: number, username: string, password: string, role: 'hr' | 'employee') {
    const [e] = await db.select().from(s.employee).where(eq(s.employee.id, employeeId));
    if (!e) throw new Error(`No employee ${employeeId}`);
-   const userId = await createUser({
-      name: `${e.firstName} ${e.lastName}`,
-      username,
-      email: e.officialEmail,
-      password,
-      role,
-   });
+   const [existing] = await db
+      .select({ id: s.user.id })
+      .from(s.user)
+      .where(eq(s.user.username, username.toLowerCase()))
+      .limit(1);
+   const userId =
+      existing?.id ??
+      (await createUser({
+         name: `${e.firstName} ${e.lastName}`,
+         username,
+         email: e.officialEmail,
+         password,
+      }));
    await db.update(s.employee).set({ userId }).where(eq(s.employee.id, employeeId));
+   await db.insert(s.member).values({ organizationId: e.organizationId, userId, role }).onConflictDoNothing();
 }
 
-export async function seed({ quiet = false } = {}) {
-   const [{ n } = { n: 0 }] = await db.select({ n: count() }).from(s.user);
-   if (n > 0) {
-      if (!quiet) console.log('ℹ️  Database already has users — skipping seed.');
+/** The platform owner: creates companies and their first HR admin (global `admin` role). */
+export async function ensureSuperAdmin() {
+   const username = process.env.SUPERADMIN_USERNAME ?? 'superadmin';
+   const [found] = await db
+      .select({ id: s.user.id })
+      .from(s.user)
+      .where(eq(s.user.username, username))
+      .limit(1);
+   if (found) return false;
+   const password = process.env.SEED_SUPERADMIN_PASSWORD;
+   // A deployed app must never get the well-known default password: the platform admin can create
+   // companies and HR admins. Locally the default is fine.
+   const deployed = Boolean(process.env.VERCEL) || process.env.NODE_ENV === 'production';
+   if (deployed && (!password || password.length < 12)) {
+      console.warn('[seed] Platform admin NOT created: set SEED_SUPERADMIN_PASSWORD (12+ characters).');
       return false;
    }
-   const started = Date.now();
-   const company = await seedCompany(db);
-   await linkAccount(company.hrEmployeeId, 'admin', process.env.SEED_ADMIN_PASSWORD ?? 'admin12345', 'admin');
+   await createUser({
+      name: 'Platform admin',
+      username,
+      email: process.env.SUPERADMIN_EMAIL ?? 'platform@example.com',
+      password: password ?? 'superadmin123',
+      role: 'admin',
+   });
+   return true;
+}
+
+/** The public demo company (~60 employees, attendance, leave, payroll…) and its two accounts. */
+async function seedDemoCompany() {
+   const [org] = await db
+      .insert(s.organization)
+      .values({ name: 'Demo company', slug: 'demo', isDemo: true })
+      .returning({ id: s.organization.id });
+   const company = await seedCompany(db, org!.id);
+   await linkAccount(company.hrEmployeeId, 'admin', process.env.SEED_ADMIN_PASSWORD ?? 'admin12345', 'hr');
    await linkAccount(
       company.staffEmployeeId,
       'employee',
       process.env.SEED_USER_PASSWORD ?? 'password123',
-      'user',
+      'employee',
    );
-   const work = await seedWorkforce(db, company);
+   const work = await seedWorkforce(db, org!.id, company);
+   return { orgId: org!.id, employees: company.employees, ...work };
+}
+
+/**
+ * Makes sure the platform admin and the demo company exist. Idempotent: does nothing for what's
+ * already there, and never touches other companies.
+ */
+export async function seed({ quiet = false } = {}) {
+   const started = Date.now();
+   const createdAdmin = await ensureSuperAdmin();
+   const [demo] = await db
+      .select({ id: s.organization.id })
+      .from(s.organization)
+      .where(eq(s.organization.isDemo, true))
+      .limit(1);
+   if (demo) {
+      if (!quiet && !createdAdmin) console.log('ℹ️  Demo company already exists — nothing to seed.');
+      return false;
+   }
+   const work = await seedDemoCompany();
    if (!quiet) {
       console.log(
-         `✅ Seeded ${company.employees} employees, ${work.attendance} check-ins, ${work.leaveRequests} leave requests, ${work.holidays} holidays in ${Date.now() - started} ms`,
+         `✅ Seeded the demo company: ${work.employees} employees, ${work.attendance} check-ins, ${work.leaveRequests} leave requests, ${work.holidays} holidays in ${Date.now() - started} ms`,
       );
-      console.log('   admin / admin12345 (HR) · employee / password123');
+      console.log(
+         '   Demo: admin / admin12345 (HR) · employee / password123 · Platform: superadmin / superadmin123',
+      );
    }
    return true;
 }

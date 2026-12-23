@@ -4,8 +4,8 @@ import { alias } from 'drizzle-orm/pg-core';
 import { z } from 'zod';
 import { localDate } from '@/lib/calendar';
 import { db } from '@/server/db';
-import { employee, loan, loanRepayment, user } from '@/server/db/schema';
-import { notify, usersOfEmployees } from '@/server/notify';
+import { employee, loan, loanRepayment } from '@/server/db/schema';
+import { hrOf, notify, usersOfEmployees } from '@/server/notify';
 import { ensureDemoPayroll, grossOf, loadPayrollSettings, salariesOn } from '@/server/payroll/engine';
 import {
    balances,
@@ -15,7 +15,7 @@ import {
    totalDue,
 } from '@/server/payroll/loans';
 import { loadRules } from '@/server/workforce/data';
-import { assertHr, nameOf, ownEmployeeId } from '../access';
+import { assertHr, inOrg, nameOf, ownEmployeeId, type Viewer } from '../access';
 import { createTRPCRouter, viewerProcedure } from '../trpc';
 
 const id = z.number().int().positive();
@@ -33,26 +33,41 @@ const monthLabel = (m: string) =>
    });
 
 /** Earliest month a newly approved loan can start deducting: this month, or after the last finalized payroll. */
-async function earliestStart() {
-   const rules = await loadRules();
+async function earliestStart(orgId: number) {
+   const rules = await loadRules(orgId);
    const thisMonth = localDate(new Date(), rules.timezone).slice(0, 7);
-   const locked = await lastFinalizedMonth();
+   const locked = await lastFinalizedMonth(orgId);
    return locked && locked >= thisMonth ? nextMonth(locked) : thisMonth;
 }
 
-/** What an employee may borrow right now. */
-async function limitsFor(employeeId: number) {
-   const rules = await loadRules();
+/**
+ * A loan whose borrower is in the viewer's company, or NOT_FOUND (ids from the browser are never
+ * trusted on their own).
+ */
+async function loanInOrg(viewer: Pick<Viewer, 'orgId'>, loanId: number) {
+   const [found] = await db
+      .select({ loan })
+      .from(loan)
+      .innerJoin(employee, eq(employee.id, loan.employeeId))
+      .where(and(eq(loan.id, loanId), inOrg(viewer)))
+      .limit(1);
+   if (!found) throw new TRPCError({ code: 'NOT_FOUND', message: 'Loan not found' });
+   return found.loan;
+}
+
+/** What an employee (of company `orgId`) may borrow right now. */
+async function limitsFor(orgId: number, employeeId: number) {
+   const rules = await loadRules(orgId);
    const today = localDate(new Date(), rules.timezone);
    const [settings, salaries, open, advanceMonth] = await Promise.all([
-      loadPayrollSettings(),
-      salariesOn(today, [employeeId]),
+      loadPayrollSettings(orgId),
+      salariesOn(orgId, today, [employeeId]),
       db
          .select({ kind: loan.kind, n: count() })
          .from(loan)
          .where(and(eq(loan.employeeId, employeeId), inArray(loan.status, ['pending', 'active'])))
          .groupBy(loan.kind),
-      earliestStart(),
+      earliestStart(orgId),
    ]);
    const openOf = (kind: 'loan' | 'advance') => (open.find((o) => o.kind === kind)?.n ?? 0) > 0;
    const salary = salaries.get(employeeId);
@@ -94,12 +109,12 @@ const withBalance = async <T extends { id: number; amount: number; interest: num
 /** Salary loans: employees request, HR approves; payroll deducts the instalments. */
 export const loanRouter = createTRPCRouter({
    /** Limits for the request form. */
-   limits: viewerProcedure.query(async ({ ctx }) => limitsFor(ownEmployeeId(ctx.viewer))),
+   limits: viewerProcedure.query(async ({ ctx }) => limitsFor(ctx.viewer.orgId, ownEmployeeId(ctx.viewer))),
 
    /** The viewer's loans with balances and repayments. */
    mine: viewerProcedure.query(async ({ ctx }) => {
       const me = ownEmployeeId(ctx.viewer);
-      await ensureDemoPayroll();
+      await ensureDemoPayroll(ctx.viewer.orgId);
       const rows = await withBalance(
          await db.select().from(loan).where(eq(loan.employeeId, me)).orderBy(desc(loan.createdAt)),
       );
@@ -128,7 +143,7 @@ export const loanRouter = createTRPCRouter({
       )
       .mutation(async ({ ctx, input }) => {
          const me = ownEmployeeId(ctx.viewer);
-         const lim = await limitsFor(me);
+         const lim = await limitsFor(ctx.viewer.orgId, me);
          if (!lim.enabled)
             throw new TRPCError({ code: 'BAD_REQUEST', message: 'Salary loans are turned off.' });
          if (!lim.gross) {
@@ -155,7 +170,7 @@ export const loanRouter = createTRPCRouter({
                message: `Repay in at most ${lim.maxInstallments} monthly instalments.`,
             });
          }
-         const interestRate = (await loadPayrollSettings()).loanInterestPercent;
+         const interestRate = (await loadPayrollSettings(ctx.viewer.orgId)).loanInterestPercent;
          const interest = flatInterest(input.amount, interestRate, input.installments);
          const installmentAmount = Math.ceil((input.amount + interest) / input.installments);
          if (installmentAmount > lim.maxInstallment) {
@@ -168,16 +183,13 @@ export const loanRouter = createTRPCRouter({
             .insert(loan)
             .values({ employeeId: me, kind: 'loan', ...input, interestRate, interest, installmentAmount })
             .returning({ id: loan.id });
-         const hr = await db.select({ id: user.id }).from(user).where(eq(user.role, 'admin'));
-         await notify(
-            hr.map((h) => h.id).filter((u) => u !== ctx.viewer.userId),
-            {
-               kind: 'loan_requested',
-               title: `${await nameOf(me)} asked for a salary loan`,
-               body: `${taka(input.amount)} over ${input.installments} month${input.installments === 1 ? '' : 's'}${interest ? ` (+ ${taka(interest)} interest at ${interestRate}% a year)` : ''}. “${input.reason}”`,
-               href: '/payroll?tab=loans',
-            },
-         );
+         await notify(await hrOf(ctx.viewer.orgId, ctx.viewer.userId), {
+            orgId: ctx.viewer.orgId,
+            kind: 'loan_requested',
+            title: `${await nameOf(me)} asked for a salary loan`,
+            body: `${taka(input.amount)} over ${input.installments} month${input.installments === 1 ? '' : 's'}${interest ? ` (+ ${taka(interest)} interest at ${interestRate}% a year)` : ''}. “${input.reason}”`,
+            href: '/payroll?tab=loans',
+         });
          return { id: row!.id, installmentAmount, interest };
       }),
 
@@ -206,7 +218,7 @@ export const loanRouter = createTRPCRouter({
       )
       .mutation(async ({ ctx, input }) => {
          const me = ownEmployeeId(ctx.viewer);
-         const lim = await limitsFor(me);
+         const lim = await limitsFor(ctx.viewer.orgId, me);
          if (!lim.advanceEnabled)
             throw new TRPCError({ code: 'BAD_REQUEST', message: 'Salary advances are turned off.' });
          if (!lim.gross) {
@@ -240,16 +252,13 @@ export const loanRouter = createTRPCRouter({
                reason: input.reason,
             })
             .returning({ id: loan.id });
-         const hr = await db.select({ id: user.id }).from(user).where(eq(user.role, 'admin'));
-         await notify(
-            hr.map((h) => h.id).filter((u) => u !== ctx.viewer.userId),
-            {
-               kind: 'loan_requested',
-               title: `${await nameOf(me)} asked for a salary advance`,
-               body: `${input.percent}% of salary (${taka(amount)}), to be deducted from ${monthLabel(lim.advanceMonth)} pay. “${input.reason}”`,
-               href: '/payroll?tab=loans',
-            },
-         );
+         await notify(await hrOf(ctx.viewer.orgId, ctx.viewer.userId), {
+            orgId: ctx.viewer.orgId,
+            kind: 'loan_requested',
+            title: `${await nameOf(me)} asked for a salary advance`,
+            body: `${input.percent}% of salary (${taka(amount)}), to be deducted from ${monthLabel(lim.advanceMonth)} pay. “${input.reason}”`,
+            href: '/payroll?tab=loans',
+         });
          return { id: row!.id, amount, month: lim.advanceMonth };
       }),
 
@@ -262,10 +271,10 @@ export const loanRouter = createTRPCRouter({
       )
       .query(async ({ ctx, input }) => {
          assertHr(ctx.viewer, 'Loans are managed by HR.');
-         await ensureDemoPayroll();
+         await ensureDemoPayroll(ctx.viewer.orgId);
          const borrower = alias(employee, 'borrower');
          const decider = alias(employee, 'decider');
-         const where: SQL[] = [];
+         const where: SQL[] = [eq(borrower.organizationId, ctx.viewer.orgId)];
          if (input.status) where.push(eq(loan.status, input.status));
          const rows = await db
             .select({
@@ -302,7 +311,8 @@ export const loanRouter = createTRPCRouter({
                desc(loan.createdAt),
             );
          const gross = await salariesOn(
-            localDate(new Date(), (await loadRules()).timezone),
+            ctx.viewer.orgId,
+            localDate(new Date(), (await loadRules(ctx.viewer.orgId)).timezone),
             rows.map((r) => r.employeeId),
          );
          return {
@@ -310,29 +320,30 @@ export const loanRouter = createTRPCRouter({
                const s = gross.get(r.employeeId);
                return { ...r, gross: s ? grossOf(s) : null };
             }),
-            earliestStart: await earliestStart(),
+            earliestStart: await earliestStart(ctx.viewer.orgId),
          };
       }),
 
    /** One loan's repayments (HR, or the borrower). */
    repayments: viewerProcedure.input(z.object({ loanId: id })).query(async ({ ctx, input }) => {
-      const [row] = await db
-         .select({ employeeId: loan.employeeId })
-         .from(loan)
-         .where(eq(loan.id, input.loanId));
-      if (!row || (!ctx.viewer.isHr && row.employeeId !== ctx.viewer.employeeId)) {
+      const row = await loanInOrg(ctx.viewer, input.loanId);
+      if (!ctx.viewer.isHr && row.employeeId !== ctx.viewer.employeeId) {
          throw new TRPCError({ code: 'NOT_FOUND', message: 'Loan not found' });
       }
       return db
          .select()
          .from(loanRepayment)
-         .where(eq(loanRepayment.loanId, input.loanId))
+         .where(eq(loanRepayment.loanId, row.id))
          .orderBy(asc(loanRepayment.createdAt));
    }),
 
    pendingCount: viewerProcedure.query(async ({ ctx }) => {
       if (!ctx.viewer.isHr) return 0;
-      const [row] = await db.select({ n: count() }).from(loan).where(eq(loan.status, 'pending'));
+      const [row] = await db
+         .select({ n: count() })
+         .from(loan)
+         .innerJoin(employee, eq(employee.id, loan.employeeId))
+         .where(and(eq(loan.status, 'pending'), inOrg(ctx.viewer)));
       return row?.n ?? 0;
    }),
 
@@ -348,8 +359,7 @@ export const loanRouter = createTRPCRouter({
       )
       .mutation(async ({ ctx, input }) => {
          assertHr(ctx.viewer, 'Only HR can decide loans.');
-         const [req] = await db.select().from(loan).where(eq(loan.id, input.id)).limit(1);
-         if (!req) throw new TRPCError({ code: 'NOT_FOUND', message: 'Loan not found' });
+         const req = await loanInOrg(ctx.viewer, input.id);
          if (req.employeeId === ctx.viewer.employeeId) {
             throw new TRPCError({ code: 'FORBIDDEN', message: 'You can’t approve your own loan.' });
          }
@@ -358,7 +368,7 @@ export const loanRouter = createTRPCRouter({
          }
          let startMonth: string | null = null;
          if (input.decision === 'approved') {
-            const earliest = await earliestStart();
+            const earliest = await earliestStart(ctx.viewer.orgId);
             startMonth = input.startMonth ?? earliest;
             if (startMonth < earliest) {
                throw new TRPCError({
@@ -383,6 +393,7 @@ export const loanRouter = createTRPCRouter({
          const borrower = (await usersOfEmployees([req.employeeId])).get(req.employeeId);
          if (borrower) {
             await notify([borrower], {
+               orgId: ctx.viewer.orgId,
                kind: 'loan_decided',
                title: `Your salary ${req.kind === 'advance' ? 'advance' : 'loan'} of ${taka(req.amount)} was ${input.decision}`,
                body:
@@ -416,8 +427,8 @@ export const loanRouter = createTRPCRouter({
       )
       .mutation(async ({ ctx, input }) => {
          assertHr(ctx.viewer, 'Only HR can change a repayment plan.');
-         const [row] = await db.select().from(loan).where(eq(loan.id, input.loanId)).limit(1);
-         if (!row || row.status !== 'active') {
+         const row = await loanInOrg(ctx.viewer, input.loanId);
+         if (row.status !== 'active') {
             throw new TRPCError({
                code: 'BAD_REQUEST',
                message: 'Only an active loan or advance can be changed.',
@@ -430,7 +441,7 @@ export const loanRouter = createTRPCRouter({
          const outstanding = totalDue(row) - b.paid;
          if (outstanding <= 0)
             throw new TRPCError({ code: 'BAD_REQUEST', message: 'Nothing is left to repay.' });
-         const earliest = await earliestStart();
+         const earliest = await earliestStart(ctx.viewer.orgId);
          if (input.nextMonth && input.nextMonth < earliest) {
             throw new TRPCError({
                code: 'BAD_REQUEST',
@@ -454,6 +465,7 @@ export const loanRouter = createTRPCRouter({
          const borrower = (await usersOfEmployees([row.employeeId])).get(row.employeeId);
          if (borrower) {
             await notify([borrower], {
+               orgId: ctx.viewer.orgId,
                kind: 'loan_decided',
                title: `HR changed your ${row.kind === 'advance' ? 'advance' : 'loan'} repayment plan`,
                body: `${taka(outstanding)} left: ${taka(installmentAmount)} a month for ${input.remainingInstallments} month${input.remainingInstallments === 1 ? '' : 's'}${startMonth ? `, from ${monthLabel(startMonth)} pay` : ''}. “${input.note}”`,
@@ -474,8 +486,8 @@ export const loanRouter = createTRPCRouter({
       )
       .mutation(async ({ ctx, input }) => {
          assertHr(ctx.viewer, 'Only HR can record repayments.');
-         const [row] = await db.select().from(loan).where(eq(loan.id, input.loanId)).limit(1);
-         if (!row || row.status !== 'active') {
+         const row = await loanInOrg(ctx.viewer, input.loanId);
+         if (row.status !== 'active') {
             throw new TRPCError({ code: 'BAD_REQUEST', message: 'Only an active loan can be repaid.' });
          }
          const paid = (await balances([row.id])).get(row.id)?.paid ?? 0;
@@ -497,6 +509,7 @@ export const loanRouter = createTRPCRouter({
             const borrower = (await usersOfEmployees([row.employeeId])).get(row.employeeId);
             if (borrower) {
                await notify([borrower], {
+                  orgId: ctx.viewer.orgId,
                   kind: 'loan_repaid',
                   title: `Your salary ${row.kind === 'advance' ? 'advance' : 'loan'} is fully repaid`,
                   body: `${taka(totalDue(row))}, settled: ${input.note}`,

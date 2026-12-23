@@ -1,7 +1,7 @@
 import 'server-only';
 import { and, desc, eq, inArray, lte, sql } from 'drizzle-orm';
 import { db } from '@/server/db';
-import { loan, loanRepayment, payrollRun } from '@/server/db/schema';
+import { employee, loan, loanRepayment, payrollRun } from '@/server/db/schema';
 
 type Db = typeof db;
 type Tx = Parameters<Parameters<Db['transaction']>[0]>[0];
@@ -34,11 +34,16 @@ export async function balances(loanIds: number[], q: Db | Tx = db) {
  * The instalment each employee owes in `month`: active loans whose repayment has started, at most
  * the regular instalment and never more than what's left.
  */
-export async function installmentsDue(month: string, q: Db | Tx = db) {
-   const active = await q
-      .select()
-      .from(loan)
-      .where(and(eq(loan.status, 'active'), lte(loan.startMonth, month)));
+export async function installmentsDue(orgId: number, month: string, q: Db | Tx = db) {
+   const active = (
+      await q
+         .select({ loan })
+         .from(loan)
+         .innerJoin(employee, eq(employee.id, loan.employeeId))
+         .where(
+            and(eq(employee.organizationId, orgId), eq(loan.status, 'active'), lte(loan.startMonth, month)),
+         )
+   ).map((r) => r.loan);
    const bal = await balances(
       active.map((l) => l.id),
       q,
@@ -103,12 +108,12 @@ export async function closeRepaidLoans(loanIds: number[], q: Db | Tx = db) {
    return done;
 }
 
-/** The latest finalized payroll month, if any: loans can only start deducting after it. */
-export async function lastFinalizedMonth() {
+/** A company's latest finalized payroll month, if any: loans can only start deducting after it. */
+export async function lastFinalizedMonth(orgId: number) {
    const [row] = await db
       .select({ month: payrollRun.month })
       .from(payrollRun)
-      .where(eq(payrollRun.status, 'finalized'))
+      .where(and(eq(payrollRun.organizationId, orgId), eq(payrollRun.status, 'finalized')))
       .orderBy(desc(payrollRun.month))
       .limit(1);
    return row?.month ?? null;

@@ -15,7 +15,7 @@ import { DEPARTMENTS, values } from '@/lib/options';
 import { db } from '@/server/db';
 import { attendance, employee, leaveType } from '@/server/db/schema';
 import { approvedLeave, fillDemoAttendance, loadHolidays, loadRules } from '@/server/workforce/data';
-import { assertCanSeeWork, ownEmployeeId } from '../access';
+import { assertCanSeeWork, inOrg, ownEmployeeId } from '../access';
 import { createTRPCRouter, viewerProcedure } from '../trpc';
 
 const isoDate = z.iso.date();
@@ -26,7 +26,7 @@ export const attendanceRouter = createTRPCRouter({
    /** The viewer's own day: status, times and what they can do next. */
    today: viewerProcedure.query(async ({ ctx }) => {
       const me = ownEmployeeId(ctx.viewer);
-      const rules = await loadRules();
+      const rules = await loadRules(ctx.viewer.orgId);
       const now = new Date();
       const today = localDate(now, rules.timezone);
       const [record] = await db
@@ -34,7 +34,7 @@ export const attendanceRouter = createTRPCRouter({
          .from(attendance)
          .where(and(eq(attendance.employeeId, me), eq(attendance.date, today)))
          .limit(1);
-      const holidays = await loadHolidays(today, today);
+      const holidays = await loadHolidays(ctx.viewer.orgId, today, today);
       const leave = (await approvedLeave([me], today, today)).get(me)?.get(today);
       const status = dayStatus({
          date: today,
@@ -57,7 +57,7 @@ export const attendanceRouter = createTRPCRouter({
 
    checkIn: viewerProcedure.mutation(async ({ ctx }) => {
       const me = ownEmployeeId(ctx.viewer);
-      const rules = await loadRules();
+      const rules = await loadRules(ctx.viewer.orgId);
       const now = new Date();
       const today = localDate(now, rules.timezone);
       const [row] = await db
@@ -71,7 +71,7 @@ export const attendanceRouter = createTRPCRouter({
 
    checkOut: viewerProcedure.mutation(async ({ ctx }) => {
       const me = ownEmployeeId(ctx.viewer);
-      const rules = await loadRules();
+      const rules = await loadRules(ctx.viewer.orgId);
       const now = new Date();
       const today = localDate(now, rules.timezone);
       const [row] = await db
@@ -98,10 +98,10 @@ export const attendanceRouter = createTRPCRouter({
       .input(z.object({ employeeId: z.number().int().positive(), month }))
       .query(async ({ ctx, input }) => {
          await assertCanSeeWork(ctx.viewer, input.employeeId);
-         const rules = await loadRules();
+         const rules = await loadRules(ctx.viewer.orgId);
          const now = new Date();
          const today = localDate(now, rules.timezone);
-         if (input.month === today.slice(0, 7)) await fillDemoAttendance(now);
+         if (input.month === today.slice(0, 7)) await fillDemoAttendance(ctx.viewer.orgId, now);
          const { start, end } = monthRange(input.month);
          const [records, holidays, leave, types] = await Promise.all([
             db
@@ -114,9 +114,12 @@ export const attendanceRouter = createTRPCRouter({
                      lte(attendance.date, end),
                   ),
                ),
-            loadHolidays(start, end),
+            loadHolidays(ctx.viewer.orgId, start, end),
             approvedLeave([input.employeeId], start, end),
-            db.select({ id: leaveType.id, name: leaveType.name, color: leaveType.color }).from(leaveType),
+            db
+               .select({ id: leaveType.id, name: leaveType.name, color: leaveType.color })
+               .from(leaveType)
+               .where(eq(leaveType.organizationId, ctx.viewer.orgId)),
          ]);
          const byDate = new Map(records.map((r) => [r.date, r]));
          const myLeave = leave.get(input.employeeId);
@@ -173,10 +176,10 @@ export const attendanceRouter = createTRPCRouter({
          }),
       )
       .query(async ({ ctx, input }) => {
-         const rules = await loadRules();
+         const rules = await loadRules(ctx.viewer.orgId);
          const now = new Date();
          const today = localDate(now, rules.timezone);
-         if (input.date === today) await fillDemoAttendance(now);
+         if (input.date === today) await fillDemoAttendance(ctx.viewer.orgId, now);
          const people = await db
             .select({
                id: employee.id,
@@ -188,6 +191,7 @@ export const attendanceRouter = createTRPCRouter({
             .from(employee)
             .where(
                and(
+                  inOrg(ctx.viewer),
                   eq(employee.status, 'active'),
                   ctx.viewer.isHr ? undefined : eq(employee.managerId, ctx.viewer.employeeId ?? -1),
                   input.department ? eq(employee.department, input.department) : undefined,
@@ -202,9 +206,12 @@ export const attendanceRouter = createTRPCRouter({
                     .from(attendance)
                     .where(and(eq(attendance.date, input.date), inArray(attendance.employeeId, ids)))
                : Promise.resolve([]),
-            loadHolidays(input.date, input.date),
+            loadHolidays(ctx.viewer.orgId, input.date, input.date),
             approvedLeave(ids.length ? ids : [-1], input.date, input.date),
-            db.select({ id: leaveType.id, name: leaveType.name, color: leaveType.color }).from(leaveType),
+            db
+               .select({ id: leaveType.id, name: leaveType.name, color: leaveType.color })
+               .from(leaveType)
+               .where(eq(leaveType.organizationId, ctx.viewer.orgId)),
          ]);
          const byEmployee = new Map(records.map((r) => [r.employeeId, r]));
          const typeById = new Map(types.map((t) => [t.id, t]));

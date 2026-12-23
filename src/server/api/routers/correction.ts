@@ -18,7 +18,7 @@ import { db } from '@/server/db';
 import { attendance, attendanceCorrection, employee } from '@/server/db/schema';
 import { approversOf, notify, usersOfEmployees } from '@/server/notify';
 import { approvedLeave, loadHolidays, loadRules } from '@/server/workforce/data';
-import { assertCanApprove, assertCanSeeWork, nameOf, ownEmployeeId } from '../access';
+import { assertCanApprove, assertCanSeeWork, inOrg, nameOf, ownEmployeeId } from '../access';
 import { createTRPCRouter, viewerProcedure } from '../trpc';
 
 const id = z.number().int().positive();
@@ -43,7 +43,7 @@ export const correctionRouter = createTRPCRouter({
    /** The viewer's recorded times for a day, to pre-fill the form (local "HH:MM"). */
    day: viewerProcedure.input(z.object({ date: z.iso.date() })).query(async ({ ctx, input }) => {
       const me = ownEmployeeId(ctx.viewer);
-      const rules = await loadRules();
+      const rules = await loadRules(ctx.viewer.orgId);
       const [row] = await db
          .select({ checkIn: attendance.checkIn, checkOut: attendance.checkOut })
          .from(attendance)
@@ -60,7 +60,7 @@ export const correctionRouter = createTRPCRouter({
 
    request: viewerProcedure.input(requestInput).mutation(async ({ ctx, input }) => {
       const me = ownEmployeeId(ctx.viewer);
-      const rules = await loadRules();
+      const rules = await loadRules(ctx.viewer.orgId);
       const now = new Date();
       const today = localDate(now, rules.timezone);
       if (input.date > today) {
@@ -75,7 +75,7 @@ export const correctionRouter = createTRPCRouter({
             message: `Corrections are possible for the last ${MAX_DAYS_BACK} days.`,
          });
       }
-      const holidays = await loadHolidays(input.date, input.date);
+      const holidays = await loadHolidays(ctx.viewer.orgId, input.date, input.date);
       if (!isWorkDay(input.date, rules, holidays.set)) {
          throw new TRPCError({ code: 'BAD_REQUEST', message: 'That day is a weekend or holiday.' });
       }
@@ -110,6 +110,7 @@ export const correctionRouter = createTRPCRouter({
          .values({ employeeId: me, date: input.date, checkIn, checkOut, reason: input.reason })
          .returning({ id: attendanceCorrection.id });
       await notify(await approversOf(me), {
+         orgId: ctx.viewer.orgId,
          kind: 'correction_requested',
          title: `${await nameOf(me)} asked to fix their attendance`,
          body: `${dateLabel(input.date)}: ${input.checkIn} – ${input.checkOut}. “${input.reason}”`,
@@ -150,11 +151,14 @@ export const correctionRouter = createTRPCRouter({
          }),
       )
       .mutation(async ({ ctx, input }) => {
-         const [req] = await db
-            .select()
+         // Only requests from people in the viewer's company exist as far as they're concerned.
+         const [found] = await db
+            .select({ req: attendanceCorrection })
             .from(attendanceCorrection)
-            .where(eq(attendanceCorrection.id, input.id))
+            .innerJoin(employee, eq(employee.id, attendanceCorrection.employeeId))
+            .where(and(eq(attendanceCorrection.id, input.id), inOrg(ctx.viewer)))
             .limit(1);
+         const req = found?.req;
          if (!req) throw new TRPCError({ code: 'NOT_FOUND', message: 'Request not found' });
          await assertCanApprove(ctx.viewer, req.employeeId, 'attendance fix');
          if (req.status !== 'pending') {
@@ -193,6 +197,7 @@ export const correctionRouter = createTRPCRouter({
          const requesterUser = (await usersOfEmployees([req.employeeId])).get(req.employeeId);
          if (requesterUser && requesterUser !== ctx.viewer.userId) {
             await notify([requesterUser], {
+               orgId: ctx.viewer.orgId,
                kind: 'correction_decided',
                title: `Your attendance fix for ${dateLabel(req.date)} was ${input.decision}`,
                body: `By ${await nameOf(ctx.viewer.employeeId)}${input.note ? `. “${input.note}”` : ''}`,
@@ -215,7 +220,8 @@ export const correctionRouter = createTRPCRouter({
       .query(async ({ ctx, input }) => {
          const requester = alias(employee, 'requester');
          const decider = alias(employee, 'decider');
-         const where: (SQL | undefined)[] = [];
+         // Always inside the viewer's company, whatever the scope.
+         const where: (SQL | undefined)[] = [eq(requester.organizationId, ctx.viewer.orgId)];
          if (input.scope === 'mine') {
             const me = ownEmployeeId(ctx.viewer);
             await assertCanSeeWork(ctx.viewer, me);
@@ -268,7 +274,7 @@ export const correctionRouter = createTRPCRouter({
                .from(attendanceCorrection)
                .innerJoin(requester, eq(requester.id, attendanceCorrection.employeeId))
                .where(filter),
-            loadRules(),
+            loadRules(ctx.viewer.orgId),
          ]);
          return {
             rows: rows.map((r) => ({
@@ -292,6 +298,7 @@ export const correctionRouter = createTRPCRouter({
          .innerJoin(requester, eq(requester.id, attendanceCorrection.employeeId))
          .where(
             and(
+               eq(requester.organizationId, ctx.viewer.orgId),
                eq(attendanceCorrection.status, 'pending'),
                ne(attendanceCorrection.employeeId, ctx.viewer.employeeId ?? -1),
                ctx.viewer.isHr ? undefined : eq(requester.managerId, ctx.viewer.employeeId ?? -1),

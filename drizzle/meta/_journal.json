@@ -50,6 +50,20 @@
       "when": 1798025695602,
       "tag": "0006_loan_interest_plans",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1798030162241,
+      "tag": "0007_multi_tenancy",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1798031527217,
+      "tag": "0008_row_level_security",
+      "breakpoints": true
     }
   ]
 }

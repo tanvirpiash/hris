@@ -2,7 +2,10 @@
 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Loader2, Pencil, Plus, Search, Trash2 } from 'lucide-react';
+import { zodResolver } from '@hookform/resolvers/zod';
 import { useState } from 'react';
+import { useForm } from 'react-hook-form';
+import { z } from 'zod';
 import { toast } from 'sonner';
 import {
    AlertDialog,
@@ -18,6 +21,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { DatePicker } from '@/components/ui/date-picker';
+import { Form, FormControl, FormField, FormItem, FormLabel, FormMessage } from '@/components/ui/form';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import {
@@ -48,10 +52,34 @@ const FIELDS = [
    ['conveyance', 'Conveyance'],
    ['otherAllowance', 'Other allowance'],
 ] as const;
-type Amounts = Record<(typeof FIELDS)[number][0] | 'monthlyTax', string>;
 
 const grossOf = (h: Pick<HistoryRow, 'basic' | 'houseRent' | 'medical' | 'conveyance' | 'otherAllowance'>) =>
    h.basic + h.houseRent + h.medical + h.conveyance + h.otherAllowance;
+
+/** Plain-label look for form labels (FormLabel defaults to a small muted style). */
+const FIELD_LABEL = 'text-sm leading-none font-medium text-foreground data-[error=true]:text-destructive';
+
+/** Whole taka from a text input ('' counts as 0). */
+const money = z.string().trim().regex(/^\d*$/, 'Whole taka only');
+const toTaka = (v: string) => Number(v || 0);
+
+/** Mirrors `payroll.saveSalary` on the server. */
+const salarySchema = z
+   .object({
+      effectiveFrom: z.string().min(1, 'Pick the date it starts'),
+      basic: money.refine((v) => toTaka(v) > 0, 'Enter the basic salary'),
+      houseRent: money,
+      medical: money,
+      conveyance: money,
+      otherAllowance: money,
+      monthlyTax: money,
+      note: z.string().trim().max(200),
+   })
+   .refine((v) => toTaka(v.monthlyTax) <= FIELDS.reduce((n, [k]) => n + toTaka(v[k]), 0), {
+      path: ['monthlyTax'],
+      message: 'Monthly tax can’t be more than the gross salary.',
+   });
+type SalaryValues = z.infer<typeof salarySchema>;
 
 function useRefresh() {
    const trpc = useTRPC();
@@ -66,24 +94,24 @@ function SalarySheet({ person, today, onClose }: { person: Person; today: string
    const history = useQuery(trpc.payroll.salaryHistory.queryOptions({ employeeId: person.id }));
    const nextMonthStart = addDays(monthRange(today.slice(0, 7)).end, 1);
    const s = person.salary;
-   // A change usually starts next month; a first salary starts when they joined.
-   const [effectiveFrom, setEffectiveFrom] = useState(s ? nextMonthStart : person.joiningDate);
-   const [amounts, setAmounts] = useState<Amounts>({
-      basic: s ? String(s.basic) : '',
-      houseRent: s ? String(s.houseRent) : '',
-      medical: s ? String(s.medical) : '',
-      conveyance: s ? String(s.conveyance) : '',
-      otherAllowance: s ? String(s.otherAllowance) : '',
-      monthlyTax: s ? String(s.monthlyTax) : '',
+   const form = useForm<SalaryValues>({
+      resolver: zodResolver(salarySchema),
+      mode: 'onChange',
+      defaultValues: {
+         // A change usually starts next month; a first salary starts when they joined.
+         effectiveFrom: s ? nextMonthStart : person.joiningDate,
+         basic: s ? String(s.basic) : '',
+         houseRent: s ? String(s.houseRent) : '',
+         medical: s ? String(s.medical) : '',
+         conveyance: s ? String(s.conveyance) : '',
+         otherAllowance: s ? String(s.otherAllowance) : '',
+         monthlyTax: s ? String(s.monthlyTax) : '',
+         note: '',
+      },
    });
-   const [note, setNote] = useState('');
    const [removing, setRemoving] = useState<HistoryRow | null>(null);
-   const num = (k: keyof Amounts) => Number(amounts[k] || 0);
-   const gross = FIELDS.reduce((n, [k]) => n + num(k), 0);
-   const valid =
-      (Object.keys(amounts) as (keyof Amounts)[]).every((k) => Number.isInteger(num(k)) && num(k) >= 0) &&
-      num('basic') > 0 &&
-      !!effectiveFrom;
+   const watched = form.watch();
+   const gross = FIELDS.reduce((n, [k]) => n + (Number(watched[k]) || 0), 0);
 
    const save = useMutation(
       trpc.payroll.saveSalary.mutationOptions({
@@ -114,112 +142,143 @@ function SalarySheet({ person, today, onClose }: { person: Person; today: string
                   {person.code} · {person.designation} · monthly amounts in BDT
                </SheetDescription>
             </SheetHeader>
-            <form
-               id='salary-form'
-               className='flex flex-1 flex-col gap-5 overflow-y-auto px-6 py-6'
-               onSubmit={(e) => {
-                  e.preventDefault();
-                  if (!valid) return;
-                  save.mutate({
-                     employeeId: person.id,
-                     effectiveFrom,
-                     basic: num('basic'),
-                     houseRent: num('houseRent'),
-                     medical: num('medical'),
-                     conveyance: num('conveyance'),
-                     otherAllowance: num('otherAllowance'),
-                     monthlyTax: num('monthlyTax'),
-                     note: note.trim() || undefined,
-                  });
-               }}
-            >
-               <div className='flex flex-col gap-1.5'>
-                  <Label htmlFor='sal-from'>Starts from</Label>
-                  <DatePicker id='sal-from' value={effectiveFrom} onChange={setEffectiveFrom} />
-                  <p className='text-xs text-muted-foreground'>
-                     Payroll uses the salary in force at the end of each month.
-                  </p>
-               </div>
-               <div className='grid grid-cols-2 gap-4'>
-                  {FIELDS.map(([k, l]) => (
-                     <div key={k} className='flex flex-col gap-1.5'>
-                        <Label htmlFor={`sal-${k}`}>{l}</Label>
-                        <Input
-                           id={`sal-${k}`}
-                           type='number'
-                           min={0}
-                           inputMode='numeric'
-                           value={amounts[k]}
-                           onChange={(e) => setAmounts((a) => ({ ...a, [k]: e.target.value }))}
-                        />
-                     </div>
-                  ))}
-                  <div className='flex flex-col gap-1.5'>
-                     <Label htmlFor='sal-tax'>Monthly tax (TDS)</Label>
-                     <Input
-                        id='sal-tax'
-                        type='number'
-                        min={0}
-                        inputMode='numeric'
-                        value={amounts.monthlyTax}
-                        onChange={(e) => setAmounts((a) => ({ ...a, monthlyTax: e.target.value }))}
-                     />
-                  </div>
-               </div>
-               <div className='flex items-center justify-between rounded-xl bg-accent px-4 py-3 text-accent-foreground'>
-                  <span className='text-sm font-medium'>Gross per month</span>
-                  <span className='text-lg font-extrabold tabular-nums'>{taka(gross)}</span>
-               </div>
-               <div className='flex flex-col gap-1.5'>
-                  <Label htmlFor='sal-note'>Note (optional)</Label>
-                  <Input
-                     id='sal-note'
-                     maxLength={200}
-                     placeholder='e.g. Annual increment, promotion'
-                     value={note}
-                     onChange={(e) => setNote(e.target.value)}
-                  />
-               </div>
-
-               <div className='flex flex-col gap-2'>
-                  <p className='text-sm font-semibold'>History</p>
-                  {!history.data && <Skeleton className='h-16 rounded-xl' />}
-                  {history.data?.length === 0 && (
-                     <p className='text-sm text-muted-foreground'>No salary set yet.</p>
+            <Form {...form}>
+               <form
+                  id='salary-form'
+                  className='flex flex-1 flex-col gap-5 overflow-y-auto px-6 py-6'
+                  onSubmit={form.handleSubmit((v) =>
+                     save.mutate({
+                        employeeId: person.id,
+                        effectiveFrom: v.effectiveFrom,
+                        basic: toTaka(v.basic),
+                        houseRent: toTaka(v.houseRent),
+                        medical: toTaka(v.medical),
+                        conveyance: toTaka(v.conveyance),
+                        otherAllowance: toTaka(v.otherAllowance),
+                        monthlyTax: toTaka(v.monthlyTax),
+                        note: v.note || undefined,
+                     }),
                   )}
-                  <ul className='flex flex-col divide-y rounded-xl border'>
-                     {history.data?.map((h) => (
-                        <li key={h.id} className='flex items-center justify-between gap-3 px-3 py-2 text-sm'>
-                           <span>
-                              <span className='block font-medium'>From {dateLabel(h.effectiveFrom)}</span>
-                              <span className='block text-xs text-muted-foreground'>
-                                 {h.monthlyTax > 0 ? `Tax ${taka(h.monthlyTax)}` : 'No tax'}
-                                 {h.note && ` · ${h.note}`}
-                              </span>
-                           </span>
-                           <span className='flex items-center gap-1'>
-                              <span className='font-semibold tabular-nums'>{taka(grossOf(h))}</span>
-                              <Button
-                                 type='button'
-                                 variant='ghost'
-                                 size='icon-sm'
-                                 className='rounded-full text-destructive'
-                                 aria-label={`Remove the salary from ${dateLabel(h.effectiveFrom)}`}
-                                 onClick={() => setRemoving(h)}
-                              >
-                                 <Trash2 />
-                              </Button>
-                           </span>
-                        </li>
+               >
+                  <FormField
+                     control={form.control}
+                     name='effectiveFrom'
+                     render={({ field, fieldState }) => (
+                        <FormItem className='gap-1.5'>
+                           <FormLabel htmlFor='sal-from' className={FIELD_LABEL}>
+                              Starts from
+                           </FormLabel>
+                           <DatePicker
+                              id='sal-from'
+                              value={field.value}
+                              onChange={field.onChange}
+                              onBlur={field.onBlur}
+                              invalid={!!fieldState.error}
+                           />
+                           <p className='text-xs text-muted-foreground'>
+                              Payroll uses the salary in force at the end of each month.
+                           </p>
+                           <FormMessage className='text-xs' />
+                        </FormItem>
+                     )}
+                  />
+                  <div className='grid grid-cols-2 gap-4'>
+                     {[...FIELDS, ['monthlyTax', 'Monthly tax (TDS)'] as const].map(([k, l]) => (
+                        <FormField
+                           key={k}
+                           control={form.control}
+                           name={k}
+                           render={({ field }) => (
+                              <FormItem className='gap-1.5'>
+                                 <FormLabel
+                                    htmlFor={k === 'monthlyTax' ? 'sal-tax' : `sal-${k}`}
+                                    className={FIELD_LABEL}
+                                 >
+                                    {l}
+                                 </FormLabel>
+                                 <FormControl>
+                                    <Input
+                                       {...field}
+                                       id={k === 'monthlyTax' ? 'sal-tax' : `sal-${k}`}
+                                       type='number'
+                                       min={0}
+                                       inputMode='numeric'
+                                    />
+                                 </FormControl>
+                                 <FormMessage className='text-xs' />
+                              </FormItem>
+                           )}
+                        />
                      ))}
-                  </ul>
-               </div>
-            </form>
+                  </div>
+                  <div className='flex items-center justify-between rounded-xl bg-accent px-4 py-3 text-accent-foreground'>
+                     <span className='text-sm font-medium'>Gross per month</span>
+                     <span className='text-lg font-extrabold tabular-nums'>{taka(gross)}</span>
+                  </div>
+                  <FormField
+                     control={form.control}
+                     name='note'
+                     render={({ field }) => (
+                        <FormItem className='gap-1.5'>
+                           <FormLabel htmlFor='sal-note' className={FIELD_LABEL}>
+                              Note (optional)
+                           </FormLabel>
+                           <FormControl>
+                              <Input
+                                 {...field}
+                                 id='sal-note'
+                                 maxLength={200}
+                                 placeholder='e.g. Annual increment, promotion'
+                              />
+                           </FormControl>
+                           <FormMessage className='text-xs' />
+                        </FormItem>
+                     )}
+                  />
+
+                  <div className='flex flex-col gap-2'>
+                     <p className='text-sm font-semibold'>History</p>
+                     {!history.data && <Skeleton className='h-16 rounded-xl' />}
+                     {history.data?.length === 0 && (
+                        <p className='text-sm text-muted-foreground'>No salary set yet.</p>
+                     )}
+                     <ul className='flex flex-col divide-y rounded-xl border'>
+                        {history.data?.map((h) => (
+                           <li
+                              key={h.id}
+                              className='flex items-center justify-between gap-3 px-3 py-2 text-sm'
+                           >
+                              <span>
+                                 <span className='block font-medium'>From {dateLabel(h.effectiveFrom)}</span>
+                                 <span className='block text-xs text-muted-foreground'>
+                                    {h.monthlyTax > 0 ? `Tax ${taka(h.monthlyTax)}` : 'No tax'}
+                                    {h.note && ` · ${h.note}`}
+                                 </span>
+                              </span>
+                              <span className='flex items-center gap-1'>
+                                 <span className='font-semibold tabular-nums'>{taka(grossOf(h))}</span>
+                                 <Button
+                                    type='button'
+                                    variant='ghost'
+                                    size='icon-sm'
+                                    className='rounded-full text-destructive'
+                                    aria-label={`Remove the salary from ${dateLabel(h.effectiveFrom)}`}
+                                    onClick={() => setRemoving(h)}
+                                 >
+                                    <Trash2 />
+                                 </Button>
+                              </span>
+                           </li>
+                        ))}
+                     </ul>
+                  </div>
+               </form>
+            </Form>
             <SheetFooter className='flex-row justify-end gap-2 border-t px-6 py-4'>
                <Button variant='outline' onClick={onClose}>
                   Cancel
                </Button>
-               <Button type='submit' form='salary-form' disabled={!valid || save.isPending}>
+               <Button type='submit' form='salary-form' disabled={!form.formState.isValid || save.isPending}>
                   {save.isPending && <Loader2 className='animate-spin' />}
                   Save salary
                </Button>

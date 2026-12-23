@@ -249,14 +249,18 @@ const AREAS = [
 const pad = (n: number, w = 2) => String(n).padStart(w, '0');
 const date = (y: number, m: number, d: number) => `${y}-${pad(m)}-${pad(d)}`;
 
-export async function seedCompany(db: Db) {
+/** Fills company `orgId` with ~60 demo employees and their profile records. */
+export async function seedCompany(db: Db, orgId: number) {
    const r = createRandom();
    const thisYear = new Date().getFullYear();
    let seq = 0;
    let phoneSeq = 1_000_000;
    const phone = () => `+880 17${String(phoneSeq++).slice(-8)}`;
 
-   type Plan = typeof employee.$inferInsert & { female: boolean; level: 'ceo' | 'head' | 'staff' };
+   type Plan = Omit<typeof employee.$inferInsert, 'organizationId'> & {
+      female: boolean;
+      level: 'ceo' | 'head' | 'staff';
+   };
    const plans: Plan[] = [];
    const person = (female: boolean) => {
       const first = female ? r.pick(FEMALE) : r.pick(MALE);
@@ -337,7 +341,7 @@ export async function seedCompany(db: Db) {
 
    const rows = await db
       .insert(employee)
-      .values(plans.map(({ female: _f, level: _l, ...p }) => p))
+      .values(plans.map(({ female: _f, level: _l, ...p }) => ({ ...p, organizationId: orgId })))
       .returning({ id: employee.id, department: employee.department, designation: employee.designation });
 
    // Hierarchy: CEO ← department heads ← staff.

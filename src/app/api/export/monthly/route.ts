@@ -3,9 +3,10 @@ import ExcelJS from 'exceljs';
 import { headers } from 'next/headers';
 import { z } from 'zod';
 import { auth } from '@/lib/auth';
+import { inRequestScope } from '@/server/api/request-scope';
 import { localDate } from '@/lib/calendar';
 import { DEPARTMENTS, label, LEAVE_STATUSES, values } from '@/lib/options';
-import { viewerOf } from '@/server/api/access';
+import { orgFromCookieHeader, viewerOf } from '@/server/api/access';
 import { loadRules } from '@/server/workforce/data';
 import { monthlyReport } from '@/server/workforce/report';
 
@@ -24,18 +25,21 @@ const query = z.object({
 const PERCENT = '0%';
 
 /** HR: one month's attendance and leave as an Excel workbook (same numbers as the Reports page). */
-export async function GET(request: Request) {
+async function handleGET(request: Request) {
    const session = await auth.api.getSession({ headers: await headers() });
    if (!session) return new Response('Unauthorized', { status: 401 });
-   if (!(await viewerOf(session.user)).isHr) return new Response('Forbidden', { status: 403 });
+   // HR of the ACTIVE company only; everything below is limited to that company.
+   const viewer = await viewerOf(session.user, orgFromCookieHeader(request.headers.get('cookie')));
+   if (viewer.orgId === null || !viewer.isHr) return new Response('Forbidden', { status: 403 });
+   const orgId = viewer.orgId;
 
    const f = query.parse(Object.fromEntries(new URL(request.url).searchParams));
-   const rules = await loadRules();
+   const rules = await loadRules(orgId);
    const thisMonth = localDate(new Date(), rules.timezone).slice(0, 7);
    const month = f.month ?? thisMonth;
    if (month > thisMonth) return new Response('That month hasn’t started yet.', { status: 400 });
 
-   const report = await monthlyReport({ month, department: f.department });
+   const report = await monthlyReport({ orgId, month, department: f.department });
 
    const out = new PassThrough();
    const workbook = new ExcelJS.stream.xlsx.WorkbookWriter({ stream: out, useStyles: true });
@@ -144,4 +148,9 @@ export async function GET(request: Request) {
          'Cache-Control': 'no-store',
       },
    });
+}
+
+/** Runs inside the caller's company scope: Postgres row-level security applies to every query. */
+export async function GET(request: Request) {
+   return inRequestScope(request, () => handleGET(request));
 }

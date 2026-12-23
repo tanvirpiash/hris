@@ -2,8 +2,11 @@
 
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowRight, Check, ChevronLeft, ChevronRight, Loader2, Plus, X } from 'lucide-react';
-import { useState } from 'react';
+import { zodResolver } from '@hookform/resolvers/zod';
+import { useEffect, useRef, useState } from 'react';
+import { useForm } from 'react-hook-form';
 import { toast } from 'sonner';
+import { z } from 'zod';
 import { PersonAvatar } from '@/components/people/person-avatar';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -17,8 +20,8 @@ import {
    DialogTitle,
 } from '@/components/ui/dialog';
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from '@/components/ui/empty';
+import { Form, FormControl, FormField, FormItem, FormLabel, FormMessage } from '@/components/ui/form';
 import { DatePicker, TimePicker } from '@/components/ui/date-picker';
-import { Label } from '@/components/ui/label';
 import {
    Sheet,
    SheetContent,
@@ -60,6 +63,22 @@ function useRefresh() {
       );
 }
 
+/** Label look of the plain `Label` (FormLabel defaults to small muted text); red on error. */
+const labelClass = 'text-sm leading-none font-medium text-foreground data-[error=true]:text-destructive';
+
+const correctionSchema = z
+   .object({
+      date: z.string().min(1, 'Pick the day'),
+      checkIn: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Pick the check-in time'),
+      checkOut: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Pick the check-out time'),
+      reason: z.string().trim().min(3, 'Say what happened (a few words is enough)').max(500),
+   })
+   .refine((v) => !v.checkIn || !v.checkOut || minutesOf(v.checkOut) > minutesOf(v.checkIn), {
+      message: 'Check-out must be after check-in.',
+      path: ['checkOut'],
+   });
+type CorrectionValues = z.infer<typeof correctionSchema>;
+
 /** Ask for a fix to one day. `date` pre-selects a day (e.g. from a missed check-out reminder). */
 export function CorrectionSheet({
    open,
@@ -74,25 +93,26 @@ export function CorrectionSheet({
 }) {
    const trpc = useTRPC();
    const refresh = useRefresh();
-   // Mounted fresh for each opening (see the `key` where it's used), so state starts clean.
-   const [form, setForm] = useState({ date: initialDate ?? '', checkIn: '', checkOut: '', reason: '' });
-   const [loadedFor, setLoadedFor] = useState<string | null>(null);
-   const set = (patch: Partial<typeof form>) => setForm((f) => ({ ...f, ...patch }));
+   // Mounted fresh for each opening (see the `key` where it's used), so the form starts clean.
+   const form = useForm<CorrectionValues>({
+      resolver: zodResolver(correctionSchema),
+      defaultValues: { date: initialDate ?? '', checkIn: '', checkOut: '', reason: '' },
+   });
+   const [date, checkIn, checkOut] = form.watch(['date', 'checkIn', 'checkOut']);
 
    // Picking a day loads that day's recorded times into the form (office hours if none).
-   const wanted = open ? form.date : '';
+   const wanted = open ? date : '';
    const day = useQuery({
       ...trpc.correction.day.queryOptions({ date: wanted }),
       enabled: !!wanted,
    });
-   if (day.data && wanted && loadedFor !== wanted) {
-      setLoadedFor(wanted);
-      setForm((f) => ({
-         ...f,
-         checkIn: day.data.checkIn ?? day.data.officeStart,
-         checkOut: day.data.checkOut ?? day.data.officeEnd,
-      }));
-   }
+   const loadedFor = useRef<string | null>(null);
+   useEffect(() => {
+      if (!day.data || !wanted || loadedFor.current === wanted) return;
+      loadedFor.current = wanted;
+      form.setValue('checkIn', day.data.checkIn ?? day.data.officeStart);
+      form.setValue('checkOut', day.data.checkOut ?? day.data.officeEnd);
+   }, [day.data, wanted, form]);
 
    const close = () => onOpenChange(false);
    const send = useMutation(
@@ -105,7 +125,8 @@ export function CorrectionSheet({
          onError: (e) => toast.error(e.message),
       }),
    );
-   const badTimes = form.checkIn && form.checkOut && minutesOf(form.checkOut) <= minutesOf(form.checkIn);
+   // Shown live (before submitting) as well, like before.
+   const badTimes = !!checkIn && !!checkOut && minutesOf(checkOut) <= minutesOf(checkIn);
    const recorded = day.data && (day.data.checkIn || day.data.checkOut);
 
    return (
@@ -117,75 +138,116 @@ export function CorrectionSheet({
                   Forgot to check in or out? Send the right times; your manager approves them.
                </SheetDescription>
             </SheetHeader>
-            <form
-               id='correction-form'
-               className='flex flex-1 flex-col gap-5 overflow-y-auto px-6 py-6'
-               onSubmit={(e) => {
-                  e.preventDefault();
-                  if (!form.date || !form.checkIn || !form.checkOut) {
-                     toast.error('Pick the day and both times.');
-                     return;
-                  }
-                  send.mutate(form);
-               }}
-            >
-               <div className='flex flex-col gap-1.5'>
-                  <Label htmlFor='fix-date'>Day</Label>
-                  <DatePicker
-                     id='fix-date'
-                     min={addDays(today, -30)}
-                     max={today}
-                     value={form.date}
-                     onChange={(v) => set({ date: v })}
+            <Form {...form}>
+               <form
+                  id='correction-form'
+                  className='flex flex-1 flex-col gap-5 overflow-y-auto px-6 py-6'
+                  onSubmit={form.handleSubmit((v) => send.mutate(v))}
+               >
+                  <FormField
+                     control={form.control}
+                     name='date'
+                     render={({ field, fieldState }) => (
+                        <FormItem className='gap-1.5'>
+                           <FormLabel className={labelClass} htmlFor='fix-date'>
+                              Day
+                           </FormLabel>
+                           <DatePicker
+                              id='fix-date'
+                              min={addDays(today, -30)}
+                              max={today}
+                              value={field.value}
+                              invalid={!!fieldState.error}
+                              onBlur={field.onBlur}
+                              onChange={field.onChange}
+                           />
+                           <FormMessage />
+                        </FormItem>
+                     )}
                   />
-               </div>
-               {form.date && day.data && (
-                  <p className='rounded-xl bg-muted/60 px-4 py-3 text-sm text-muted-foreground'>
-                     {recorded
-                        ? `Recorded: in ${day.data.checkIn ?? '—'}, out ${day.data.checkOut ?? '— (no check-out)'}.`
-                        : 'Nothing was recorded that day.'}
-                  </p>
-               )}
-               <div className='grid grid-cols-2 gap-4'>
-                  <div className='flex flex-col gap-1.5'>
-                     <Label htmlFor='fix-in'>Checked in at</Label>
-                     <TimePicker
-                        id='fix-in'
-                        aria-label='Checked in at'
-                        value={form.checkIn}
-                        onChange={(v) => set({ checkIn: v })}
+                  {date && day.data && (
+                     <p className='rounded-xl bg-muted/60 px-4 py-3 text-sm text-muted-foreground'>
+                        {recorded
+                           ? `Recorded: in ${day.data.checkIn ?? '—'}, out ${day.data.checkOut ?? '— (no check-out)'}.`
+                           : 'Nothing was recorded that day.'}
+                     </p>
+                  )}
+                  <div className='grid grid-cols-2 gap-4'>
+                     <FormField
+                        control={form.control}
+                        name='checkIn'
+                        render={({ field, fieldState }) => (
+                           <FormItem className='gap-1.5'>
+                              <FormLabel className={labelClass} htmlFor='fix-in'>
+                                 Checked in at
+                              </FormLabel>
+                              <TimePicker
+                                 id='fix-in'
+                                 aria-label='Checked in at'
+                                 value={field.value}
+                                 invalid={!!fieldState.error}
+                                 onChange={field.onChange}
+                              />
+                              <FormMessage />
+                           </FormItem>
+                        )}
+                     />
+                     <FormField
+                        control={form.control}
+                        name='checkOut'
+                        render={({ field, fieldState }) => (
+                           <FormItem className='gap-1.5'>
+                              <FormLabel className={labelClass} htmlFor='fix-out'>
+                                 Checked out at
+                              </FormLabel>
+                              <TimePicker
+                                 id='fix-out'
+                                 aria-label='Checked out at'
+                                 value={field.value}
+                                 invalid={!!fieldState.error || badTimes}
+                                 onChange={field.onChange}
+                              />
+                              {/* The schema's message after submit; the same hint live before that. */}
+                              {fieldState.error ? (
+                                 <FormMessage />
+                              ) : (
+                                 badTimes && (
+                                    <p className='text-sm text-destructive'>
+                                       Check-out must be after check-in.
+                                    </p>
+                                 )
+                              )}
+                           </FormItem>
+                        )}
                      />
                   </div>
-                  <div className='flex flex-col gap-1.5'>
-                     <Label htmlFor='fix-out'>Checked out at</Label>
-                     <TimePicker
-                        id='fix-out'
-                        aria-label='Checked out at'
-                        value={form.checkOut}
-                        invalid={!!badTimes}
-                        onChange={(v) => set({ checkOut: v })}
-                     />
-                  </div>
-               </div>
-               {badTimes && (
-                  <p className='-mt-3 text-sm text-destructive'>Check-out must be after check-in.</p>
-               )}
-               <div className='flex flex-col gap-1.5'>
-                  <Label htmlFor='fix-reason'>What happened?</Label>
-                  <Textarea
-                     id='fix-reason'
-                     rows={3}
-                     value={form.reason}
-                     onChange={(e) => set({ reason: e.target.value })}
-                     placeholder='e.g. Forgot to check out after the client meeting'
+                  <FormField
+                     control={form.control}
+                     name='reason'
+                     render={({ field }) => (
+                        <FormItem className='gap-1.5'>
+                           <FormLabel className={labelClass} htmlFor='fix-reason'>
+                              What happened?
+                           </FormLabel>
+                           <FormControl>
+                              <Textarea
+                                 id='fix-reason'
+                                 rows={3}
+                                 placeholder='e.g. Forgot to check out after the client meeting'
+                                 {...field}
+                              />
+                           </FormControl>
+                           <FormMessage />
+                        </FormItem>
+                     )}
                   />
-               </div>
-            </form>
+               </form>
+            </Form>
             <SheetFooter className='flex-row justify-end gap-2 border-t px-6 py-4'>
                <Button variant='outline' onClick={close}>
                   Cancel
                </Button>
-               <Button type='submit' form='correction-form' disabled={send.isPending || !!badTimes}>
+               <Button type='submit' form='correction-form' disabled={send.isPending || badTimes}>
                   {send.isPending && <Loader2 className='animate-spin' />}
                   Send for approval
                </Button>
@@ -194,6 +256,9 @@ export function CorrectionSheet({
       </Sheet>
    );
 }
+
+const decideSchema = z.object({ note: z.string().trim().max(500) });
+type DecideValues = z.infer<typeof decideSchema>;
 
 function DecideDialog({
    row,
@@ -208,13 +273,13 @@ function DecideDialog({
 }) {
    const trpc = useTRPC();
    const refresh = useRefresh();
-   const [note, setNote] = useState('');
+   const form = useForm<DecideValues>({ resolver: zodResolver(decideSchema), defaultValues: { note: '' } });
    const decide = useMutation(
       trpc.correction.decide.mutationOptions({
          onSuccess: () => {
             toast.success(decision === 'approved' ? 'Attendance updated' : 'Request rejected');
             void refresh();
-            setNote('');
+            form.reset({ note: '' });
             onClose();
          },
          onError: (e) => toast.error(e.message),
@@ -237,20 +302,39 @@ function DecideDialog({
                   Their attendance for that day will be set to these times.
                </p>
             )}
-            <div className='flex flex-col gap-1.5'>
-               <Label htmlFor='fix-note'>
-                  Note {decision === 'rejected' ? '(recommended)' : '(optional)'}
-               </Label>
-               <Textarea id='fix-note' rows={3} value={note} onChange={(e) => setNote(e.target.value)} />
-            </div>
+            <Form {...form}>
+               <form
+                  id='decide-correction'
+                  onSubmit={form.handleSubmit(
+                     (v) => row && decide.mutate({ id: row.id, decision, note: v.note || undefined }),
+                  )}
+               >
+                  <FormField
+                     control={form.control}
+                     name='note'
+                     render={({ field }) => (
+                        <FormItem className='gap-1.5'>
+                           <FormLabel className={labelClass} htmlFor='fix-note'>
+                              Note {decision === 'rejected' ? '(recommended)' : '(optional)'}
+                           </FormLabel>
+                           <FormControl>
+                              <Textarea id='fix-note' rows={3} {...field} />
+                           </FormControl>
+                           <FormMessage />
+                        </FormItem>
+                     )}
+                  />
+               </form>
+            </Form>
             <DialogFooter>
                <Button variant='outline' onClick={onClose}>
                   Back
                </Button>
                <Button
+                  type='submit'
+                  form='decide-correction'
                   variant={decision === 'rejected' ? 'destructive' : 'default'}
                   disabled={decide.isPending}
-                  onClick={() => row && decide.mutate({ id: row.id, decision, note: note || undefined })}
                >
                   {decision === 'approved' ? 'Approve' : 'Reject'}
                </Button>

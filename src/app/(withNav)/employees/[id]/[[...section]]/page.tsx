@@ -1,27 +1,39 @@
 import type { Metadata } from 'next';
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { notFound } from 'next/navigation';
 import { ProfileView } from '@/components/profile/profile-view';
-import { db } from '@/server/db';
+import { db, withOrgScope } from '@/server/db';
 import { employee } from '@/server/db/schema';
-import { idParam, requireHr } from '../../../_lib';
+import { getMaybeViewer, idParam, requireHr, scoped } from '../../../_lib';
 
 type Props = { params: Promise<{ id: string; section?: string[] }> };
 
 export async function generateMetadata({ params }: Props): Promise<Metadata> {
    const id = idParam((await params).id);
-   const [e] = await db
-      .select({ first: employee.firstName, last: employee.lastName })
-      .from(employee)
-      .where(eq(employee.id, id));
+   // Metadata runs before the page's checks: only HR of the employee's own company sees the name.
+   const viewer = await getMaybeViewer();
+   if (viewer.orgId === null || !viewer.isHr) return { title: 'Employee' };
+   const orgId = viewer.orgId;
+   const [e] = await withOrgScope(orgId, () =>
+      db
+         .select({ first: employee.firstName, last: employee.lastName })
+         .from(employee)
+         .where(and(eq(employee.id, id), eq(employee.organizationId, orgId))),
+   );
    return { title: e ? `${e.first} ${e.last}` : 'Employee' };
 }
 
 export default async function EmployeeProfilePage({ params }: Props) {
-   await requireHr();
+   const viewer = await requireHr();
    const p = await params;
    const id = idParam(p.id);
-   const [exists] = await db.select({ id: employee.id }).from(employee).where(eq(employee.id, id));
+   // Another company's employee is simply "not found".
+   const [exists] = await scoped(viewer, () =>
+      db
+         .select({ id: employee.id })
+         .from(employee)
+         .where(and(eq(employee.id, id), eq(employee.organizationId, viewer.orgId))),
+   );
    if (!exists) notFound();
    return <ProfileView employeeId={id} basePath={`/employees/${id}`} segments={p.section ?? []} />;
 }

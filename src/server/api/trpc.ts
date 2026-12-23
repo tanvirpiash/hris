@@ -1,9 +1,9 @@
 import { initTRPC, TRPCError } from '@trpc/server';
-import { viewerOf } from './access';
+import { orgFromCookieHeader, requireOrg, viewerOf } from './access';
 import superjson from 'superjson';
 import { ZodError, z } from 'zod';
 import { auth } from '@/lib/auth';
-import { db } from '@/server/db';
+import { db, withOrgScope } from '@/server/db';
 
 export async function createTRPCContext(opts: { headers: Headers }) {
    const session = await auth.api.getSession({ headers: opts.headers });
@@ -36,14 +36,6 @@ export const protectedProcedure = t.procedure.use(({ ctx, next }) => {
    return next({ ctx: { ...ctx, session: ctx.session, user: ctx.session.user } });
 });
 
-/** Requires the `admin` role (HR) via the Better Auth admin plugin. */
-export const adminProcedure = protectedProcedure.use(({ ctx, next }) => {
-   if (ctx.user.role !== 'admin') {
-      throw new TRPCError({ code: 'FORBIDDEN', message: 'Admin access required' });
-   }
-   return next();
-});
-
 /** Common zod helpers. */
 export const idInput = z.object({ id: z.coerce.number().int().positive() });
 /**
@@ -62,7 +54,26 @@ export const optionalText = z
    .nullish()
    .transform((v) => (v === undefined ? undefined : v || null));
 
-/** Signed in, with `ctx.viewer` (HR flag and the viewer's own employee id) for access checks. */
+/**
+ * Signed in AND inside a company: `ctx.viewer` has the active company (`orgId`), whether they're
+ * HR there, and their own employee id. Every company-level query must be scoped to `viewer.orgId`.
+ */
 export const viewerProcedure = protectedProcedure.use(async ({ ctx, next }) => {
-   return next({ ctx: { ...ctx, viewer: await viewerOf(ctx.user) } });
+   const viewer = requireOrg(await viewerOf(ctx.user, orgFromCookieHeader(ctx.headers.get('cookie'))));
+   // Row-level security: the whole procedure runs in one transaction as the restricted role, limited
+   // to the viewer's company. tRPC's `next()` RETURNS failures instead of throwing them; rethrow so
+   // the transaction rolls back (a failed mutation must not keep half its writes).
+   return withOrgScope(viewer.orgId, async () => {
+      const result = await next({ ctx: { ...ctx, viewer } });
+      if (!result.ok) throw result.error;
+      return result;
+   });
+});
+
+/** Platform owner only (global `admin` role): creates companies and their first HR admin. */
+export const superAdminProcedure = protectedProcedure.use(({ ctx, next }) => {
+   if (ctx.user.role !== 'admin') {
+      throw new TRPCError({ code: 'FORBIDDEN', message: 'Only the platform admin can do that.' });
+   }
+   return next();
 });

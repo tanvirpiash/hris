@@ -1,9 +1,12 @@
 'use client';
 
+import { zodResolver } from '@hookform/resolvers/zod';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ChevronLeft, ChevronRight, Loader2, Pencil, Plus, Trash2 } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import { useForm } from 'react-hook-form';
 import { toast } from 'sonner';
+import { z } from 'zod';
 import { formatDate } from '@/components/profile/value';
 import {
    AlertDialog,
@@ -27,6 +30,7 @@ import {
    DialogTitle,
 } from '@/components/ui/dialog';
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from '@/components/ui/empty';
+import { Form, FormControl, FormField, FormItem, FormMessage } from '@/components/ui/form';
 import { DatePicker, TimePicker } from '@/components/ui/date-picker';
 import { Input } from '@/components/ui/input';
 import { TimezonePicker } from '@/components/ui/timezone-picker';
@@ -61,15 +65,53 @@ function useRefresh() {
 
 /* ---------------------------------------------------------------------------------------------- */
 
+const time = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Use HH:MM (24-hour)');
+
+/** A number typed into an input: kept as a string in the form, validated and converted on submit. */
+const numberText = (required: string, n: z.ZodType<number, string>) =>
+   z.string().trim().min(1, required).pipe(n);
+
+/** Mirrors `settings.updateRules` on the server. */
+const rulesSchema = z
+   .object({
+      workDays: z.array(z.number().int().min(0).max(6)).min(1, 'Pick at least one working day.'),
+      officeStart: time,
+      officeEnd: time,
+      graceMinutes: numberText(
+         'Enter the grace period.',
+         z.coerce
+            .number<string>()
+            .int('Grace period must be 0–240 minutes.')
+            .min(0, 'Grace period must be 0–240 minutes.')
+            .max(240, 'Grace period must be 0–240 minutes.'),
+      ),
+      fullDayHours: numberText(
+         'Enter the hours in a full day.',
+         z.coerce
+            .number<string>()
+            .min(1, 'A full day must be 1–24 hours.')
+            .max(24, 'A full day must be 1–24 hours.'),
+      ),
+      timezone: z.string().trim().min(1, 'Choose a time zone.'),
+   })
+   .refine((r) => minutesOf(r.officeEnd) > minutesOf(r.officeStart), {
+      message: 'Office hours must end after they start.',
+      path: ['officeEnd'],
+   });
+
+const rulesValues = (r: Rules): z.input<typeof rulesSchema> => ({
+   ...r,
+   graceMinutes: String(r.graceMinutes),
+   fullDayHours: String(r.fullDayHours),
+});
+
 function RulesForm({ initial }: { initial: Rules }) {
    const trpc = useTRPC();
    const refresh = useRefresh();
-   const [form, setForm] = useState({
-      ...initial,
-      graceMinutes: String(initial.graceMinutes),
-      fullDayHours: String(initial.fullDayHours),
+   const form = useForm<z.input<typeof rulesSchema>, unknown, z.output<typeof rulesSchema>>({
+      resolver: zodResolver(rulesSchema),
+      defaultValues: rulesValues(initial),
    });
-   const set = (patch: Partial<typeof form>) => setForm((f) => ({ ...f, ...patch }));
    const save = useMutation(
       trpc.settings.updateRules.mutationOptions({
          onSuccess: () => {
@@ -79,156 +121,170 @@ function RulesForm({ initial }: { initial: Rules }) {
          onError: (e) => toast.error(e.message),
       }),
    );
-
-   const grace = Number(form.graceMinutes);
-   const hours = Number(form.fullDayHours);
-   const problems = [
-      form.workDays.length === 0 && 'Pick at least one working day.',
-      form.officeStart &&
-         form.officeEnd &&
-         minutesOf(form.officeEnd) <= minutesOf(form.officeStart) &&
-         'Office hours must end after they start.',
-      (!Number.isInteger(grace) || grace < 0 || grace > 240) && 'Grace period must be 0–240 minutes.',
-      (!Number.isFinite(hours) || hours < 1 || hours > 24) && 'A full day must be 1–24 hours.',
-      !form.timezone.trim() && 'Choose a time zone.',
-   ].filter((p): p is string => typeof p === 'string');
-   const dirty =
-      JSON.stringify({ ...form, graceMinutes: grace, fullDayHours: hours }) !==
-      JSON.stringify({ ...initial });
+   const dirty = form.formState.isDirty;
+   const officeStart = form.watch('officeStart');
 
    return (
-      <Card className='gap-6 rounded-2xl p-6 shadow-soft ring-border'>
-         <fieldset className='flex flex-col gap-2'>
-            <legend className='mb-2 text-sm font-medium'>Working days</legend>
-            <div className='flex flex-wrap gap-2'>
-               {WEEKDAYS.map(([v, l]) => {
-                  const day = Number(v);
-                  const on = form.workDays.includes(day);
-                  return (
-                     <button
-                        key={v}
+      <Form {...form}>
+         <Card className='gap-6 rounded-2xl p-6 shadow-soft ring-border'>
+            <form id='rules-form' className='contents' onSubmit={form.handleSubmit((v) => save.mutate(v))}>
+               <FormField
+                  control={form.control}
+                  name='workDays'
+                  render={({ field }) => (
+                     <FormItem className='gap-0'>
+                        <fieldset className='flex flex-col gap-2'>
+                           <legend className='mb-2 text-sm font-medium'>Working days</legend>
+                           <div className='flex flex-wrap gap-2'>
+                              {WEEKDAYS.map(([v, l]) => {
+                                 const day = Number(v);
+                                 const on = field.value.includes(day);
+                                 return (
+                                    <button
+                                       key={v}
+                                       type='button'
+                                       aria-pressed={on}
+                                       onClick={() =>
+                                          field.onChange(
+                                             on
+                                                ? field.value.filter((d) => d !== day)
+                                                : [...field.value, day].toSorted((a, b) => a - b),
+                                          )
+                                       }
+                                       className={cn(
+                                          'h-9 rounded-full border px-4 text-sm font-medium transition-colors',
+                                          on
+                                             ? 'border-primary bg-primary text-primary-foreground'
+                                             : 'bg-card text-muted-foreground hover:bg-muted',
+                                       )}
+                                    >
+                                       {l.slice(0, 3)}
+                                    </button>
+                                 );
+                              })}
+                           </div>
+                           <p className='text-xs text-muted-foreground'>
+                              Other days count as the weekend: no attendance is expected and leave skips them.
+                           </p>
+                        </fieldset>
+                        <FormMessage className='mt-2' />
+                     </FormItem>
+                  )}
+               />
+
+               <div className='grid gap-4 sm:grid-cols-2 lg:grid-cols-4'>
+                  <FormField
+                     control={form.control}
+                     name='officeStart'
+                     render={({ field, fieldState }) => (
+                        <FormItem>
+                           <Label htmlFor='office-start'>Office opens</Label>
+                           <FormControl>
+                              <TimePicker
+                                 id='office-start'
+                                 aria-label='Office opens'
+                                 step={15}
+                                 invalid={!!fieldState.error}
+                                 value={field.value}
+                                 onChange={field.onChange}
+                              />
+                           </FormControl>
+                           <FormMessage />
+                        </FormItem>
+                     )}
+                  />
+                  <FormField
+                     control={form.control}
+                     name='officeEnd'
+                     render={({ field, fieldState }) => (
+                        <FormItem>
+                           <Label htmlFor='office-end'>Office closes</Label>
+                           <FormControl>
+                              <TimePicker
+                                 id='office-end'
+                                 aria-label='Office closes'
+                                 step={15}
+                                 invalid={!!fieldState.error}
+                                 value={field.value}
+                                 onChange={field.onChange}
+                              />
+                           </FormControl>
+                           <FormMessage />
+                        </FormItem>
+                     )}
+                  />
+                  <FormField
+                     control={form.control}
+                     name='graceMinutes'
+                     render={({ field }) => (
+                        <FormItem>
+                           <Label htmlFor='grace'>Grace period (minutes)</Label>
+                           <FormControl>
+                              <Input id='grace' type='number' min={0} max={240} {...field} />
+                           </FormControl>
+                           <FormMessage />
+                        </FormItem>
+                     )}
+                  />
+                  <FormField
+                     control={form.control}
+                     name='fullDayHours'
+                     render={({ field }) => (
+                        <FormItem>
+                           <Label htmlFor='full-day'>Full day (hours)</Label>
+                           <FormControl>
+                              <Input id='full-day' type='number' min={1} max={24} step={0.5} {...field} />
+                           </FormControl>
+                           <FormMessage />
+                        </FormItem>
+                     )}
+                  />
+               </div>
+               <p className='-mt-3 text-xs text-muted-foreground'>
+                  A check-in after {officeStart || '—'} plus the grace period counts as late.
+               </p>
+
+               <FormField
+                  control={form.control}
+                  name='timezone'
+                  render={({ field, fieldState }) => (
+                     <FormItem className='max-w-sm'>
+                        <Label htmlFor='timezone'>Time zone</Label>
+                        <FormControl>
+                           <TimezonePicker
+                              id='timezone'
+                              invalid={!!fieldState.error}
+                              value={field.value}
+                              onChange={field.onChange}
+                           />
+                        </FormControl>
+                        <p className='text-xs text-muted-foreground'>
+                           Decides which calendar day a check-in belongs to.
+                        </p>
+                        <FormMessage />
+                     </FormItem>
+                  )}
+               />
+
+               <div className='flex gap-2'>
+                  <Button type='submit' className='rounded-full' disabled={!dirty || save.isPending}>
+                     {save.isPending && <Loader2 className='animate-spin' />}
+                     Save rules
+                  </Button>
+                  {dirty && (
+                     <Button
                         type='button'
-                        aria-pressed={on}
-                        onClick={() =>
-                           set({
-                              workDays: on
-                                 ? form.workDays.filter((d) => d !== day)
-                                 : [...form.workDays, day].toSorted((a, b) => a - b),
-                           })
-                        }
-                        className={cn(
-                           'h-9 rounded-full border px-4 text-sm font-medium transition-colors',
-                           on
-                              ? 'border-primary bg-primary text-primary-foreground'
-                              : 'bg-card text-muted-foreground hover:bg-muted',
-                        )}
+                        variant='ghost'
+                        className='rounded-full'
+                        onClick={() => form.reset(rulesValues(initial))}
                      >
-                        {l.slice(0, 3)}
-                     </button>
-                  );
-               })}
-            </div>
-            <p className='text-xs text-muted-foreground'>
-               Other days count as the weekend: no attendance is expected and leave skips them.
-            </p>
-         </fieldset>
-
-         <div className='grid gap-4 sm:grid-cols-2 lg:grid-cols-4'>
-            <div className='flex flex-col gap-2'>
-               <Label htmlFor='office-start'>Office opens</Label>
-               <TimePicker
-                  id='office-start'
-                  aria-label='Office opens'
-                  step={15}
-                  value={form.officeStart}
-                  onChange={(v) => set({ officeStart: v })}
-               />
-            </div>
-            <div className='flex flex-col gap-2'>
-               <Label htmlFor='office-end'>Office closes</Label>
-               <TimePicker
-                  id='office-end'
-                  aria-label='Office closes'
-                  step={15}
-                  value={form.officeEnd}
-                  onChange={(v) => set({ officeEnd: v })}
-               />
-            </div>
-            <div className='flex flex-col gap-2'>
-               <Label htmlFor='grace'>Grace period (minutes)</Label>
-               <Input
-                  id='grace'
-                  type='number'
-                  min={0}
-                  max={240}
-                  value={form.graceMinutes}
-                  onChange={(e) => set({ graceMinutes: e.target.value })}
-               />
-            </div>
-            <div className='flex flex-col gap-2'>
-               <Label htmlFor='full-day'>Full day (hours)</Label>
-               <Input
-                  id='full-day'
-                  type='number'
-                  min={1}
-                  max={24}
-                  step={0.5}
-                  value={form.fullDayHours}
-                  onChange={(e) => set({ fullDayHours: e.target.value })}
-               />
-            </div>
-         </div>
-         <p className='-mt-3 text-xs text-muted-foreground'>
-            A check-in after {form.officeStart || '—'} plus the grace period counts as late.
-         </p>
-
-         <div className='flex max-w-sm flex-col gap-2'>
-            <Label htmlFor='timezone'>Time zone</Label>
-            <TimezonePicker id='timezone' value={form.timezone} onChange={(tz) => set({ timezone: tz })} />
-            <p className='text-xs text-muted-foreground'>Decides which calendar day a check-in belongs to.</p>
-         </div>
-
-         {problems.length > 0 && (
-            <ul className='rounded-xl bg-destructive/10 px-4 py-3 text-sm text-destructive'>
-               {problems.map((p) => (
-                  <li key={p}>{p}</li>
-               ))}
-            </ul>
-         )}
-
-         <div className='flex gap-2'>
-            <Button
-               className='rounded-full'
-               disabled={!dirty || problems.length > 0 || save.isPending}
-               onClick={() =>
-                  save.mutate({
-                     ...form,
-                     timezone: form.timezone.trim(),
-                     graceMinutes: grace,
-                     fullDayHours: hours,
-                  })
-               }
-            >
-               {save.isPending && <Loader2 className='animate-spin' />}
-               Save rules
-            </Button>
-            {dirty && (
-               <Button
-                  variant='ghost'
-                  className='rounded-full'
-                  onClick={() =>
-                     setForm({
-                        ...initial,
-                        graceMinutes: String(initial.graceMinutes),
-                        fullDayHours: String(initial.fullDayHours),
-                     })
-                  }
-               >
-                  Discard changes
-               </Button>
-            )}
-         </div>
-      </Card>
+                        Discard changes
+                     </Button>
+                  )}
+               </div>
+            </form>
+         </Card>
+      </Form>
    );
 }
 
@@ -242,43 +298,63 @@ function WorkRules() {
 
 /* ---------------------------------------------------------------------------------------------- */
 
+/** Mirrors `settings.updateLeaveType` (the allowance is only needed when there's a limit). */
+const leaveTypeSchema = z
+   .object({
+      name: z.string().trim().min(2, 'At least 2 characters.').max(60, 'At most 60 characters.'),
+      unlimited: z.boolean(),
+      allowance: z.string().trim(),
+      active: z.boolean(),
+   })
+   .superRefine((v, ctx) => {
+      if (v.unlimited) return;
+      const n = Number(v.allowance);
+      if (v.allowance === '' || !Number.isInteger(n) || n < 0 || n > 365) {
+         ctx.addIssue({
+            code: 'custom',
+            message: 'Days per year must be a whole number from 0 to 365.',
+            path: ['allowance'],
+         });
+      }
+   })
+   .transform((v) => ({
+      name: v.name,
+      yearlyAllowance: v.unlimited ? null : Number(v.allowance),
+      active: v.active,
+   }));
+
+const leaveTypeValues = (t: LeaveType | null): z.input<typeof leaveTypeSchema> => ({
+   name: t?.name ?? '',
+   allowance: t?.yearlyAllowance == null ? '' : String(t.yearlyAllowance),
+   unlimited: t ? t.yearlyAllowance === null : false,
+   active: t?.active ?? true,
+});
+
 function LeaveTypeDialog({ type, onClose }: { type: LeaveType | null; onClose: () => void }) {
    const trpc = useTRPC();
    const refresh = useRefresh();
-   const [form, setForm] = useState({ name: '', allowance: '', unlimited: false, active: true });
-   const [shownFor, setShownFor] = useState<number | null>(null);
+   const form = useForm<z.input<typeof leaveTypeSchema>, unknown, z.output<typeof leaveTypeSchema>>({
+      resolver: zodResolver(leaveTypeSchema),
+      defaultValues: leaveTypeValues(type),
+   });
    // Load the row into the form whenever a different leave type is opened.
-   if (type && shownFor !== type.id) {
-      setShownFor(type.id);
-      setForm({
-         name: type.name,
-         allowance: type.yearlyAllowance === null ? '' : String(type.yearlyAllowance),
-         unlimited: type.yearlyAllowance === null,
-         active: type.active,
-      });
-   }
-   const close = () => {
-      setShownFor(null);
-      onClose();
-   };
+   useEffect(() => {
+      if (type) form.reset(leaveTypeValues(type));
+   }, [type, form]);
    const save = useMutation(
       trpc.settings.updateLeaveType.mutationOptions({
          onSuccess: () => {
             toast.success('Leave type saved');
             void refresh();
-            close();
+            onClose();
          },
          onError: (e) => toast.error(e.message),
       }),
    );
-   const allowance = Number(form.allowance);
-   const allowanceOk =
-      form.unlimited ||
-      (form.allowance !== '' && Number.isInteger(allowance) && allowance >= 0 && allowance <= 365);
-   const nameOk = form.name.trim().length >= 2;
+   const unlimited = form.watch('unlimited');
 
    return (
-      <Dialog open={type !== null} onOpenChange={(o) => !o && close()}>
+      <Dialog open={type !== null} onOpenChange={(o) => !o && onClose()}>
          <DialogContent>
             <DialogHeader>
                <DialogTitle>Edit {type?.name}</DialogTitle>
@@ -286,68 +362,84 @@ function LeaveTypeDialog({ type, onClose }: { type: LeaveType | null; onClose: (
                   Changing the allowance applies to this year’s balances straight away.
                </DialogDescription>
             </DialogHeader>
-            <div className='flex flex-col gap-4'>
-               <div className='flex flex-col gap-2'>
-                  <Label htmlFor='lt-name'>Name</Label>
-                  <Input
-                     id='lt-name'
-                     value={form.name}
-                     maxLength={60}
-                     onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
+            <Form {...form}>
+               <form
+                  id='leave-type-form'
+                  className='flex flex-col gap-4'
+                  onSubmit={form.handleSubmit((v) => type && save.mutate({ id: type.id, ...v }))}
+               >
+                  <FormField
+                     control={form.control}
+                     name='name'
+                     render={({ field }) => (
+                        <FormItem>
+                           <Label htmlFor='lt-name'>Name</Label>
+                           <FormControl>
+                              <Input id='lt-name' maxLength={60} {...field} />
+                           </FormControl>
+                           <FormMessage />
+                        </FormItem>
+                     )}
                   />
-               </div>
-               <div className='flex items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-sm font-medium'>
-                  <Label htmlFor='lt-unlimited'>No yearly limit</Label>
-                  <Switch
-                     id='lt-unlimited'
-                     checked={form.unlimited}
-                     onCheckedChange={(v) => setForm((f) => ({ ...f, unlimited: v }))}
+                  <FormField
+                     control={form.control}
+                     name='unlimited'
+                     render={({ field }) => (
+                        <FormItem className='flex-row items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-sm font-medium'>
+                           <Label htmlFor='lt-unlimited'>No yearly limit</Label>
+                           <FormControl>
+                              <Switch
+                                 id='lt-unlimited'
+                                 checked={field.value}
+                                 onCheckedChange={field.onChange}
+                              />
+                           </FormControl>
+                        </FormItem>
+                     )}
                   />
-               </div>
-               {!form.unlimited && (
-                  <div className='flex flex-col gap-2'>
-                     <Label htmlFor='lt-allowance'>Days per year</Label>
-                     <Input
-                        id='lt-allowance'
-                        type='number'
-                        min={0}
-                        max={365}
-                        value={form.allowance}
-                        aria-invalid={!allowanceOk}
-                        onChange={(e) => setForm((f) => ({ ...f, allowance: e.target.value }))}
+                  {!unlimited && (
+                     <FormField
+                        control={form.control}
+                        name='allowance'
+                        render={({ field }) => (
+                           <FormItem>
+                              <Label htmlFor='lt-allowance'>Days per year</Label>
+                              <FormControl>
+                                 <Input id='lt-allowance' type='number' min={0} max={365} {...field} />
+                              </FormControl>
+                              <FormMessage />
+                           </FormItem>
+                        )}
                      />
-                  </div>
-               )}
-               <div className='flex items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-sm font-medium'>
-                  <span>
-                     <Label htmlFor='lt-active'>Available to request</Label>
-                     <span className='block text-xs font-normal text-muted-foreground'>
-                        Turning it off hides it from new requests; past leave is kept.
-                     </span>
-                  </span>
-                  <Switch
-                     id='lt-active'
-                     checked={form.active}
-                     onCheckedChange={(v) => setForm((f) => ({ ...f, active: v }))}
+                  )}
+                  <FormField
+                     control={form.control}
+                     name='active'
+                     render={({ field }) => (
+                        <FormItem className='flex-row items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-sm font-medium'>
+                           <span>
+                              <Label htmlFor='lt-active'>Available to request</Label>
+                              <span className='block text-xs font-normal text-muted-foreground'>
+                                 Turning it off hides it from new requests; past leave is kept.
+                              </span>
+                           </span>
+                           <FormControl>
+                              <Switch id='lt-active' checked={field.value} onCheckedChange={field.onChange} />
+                           </FormControl>
+                        </FormItem>
+                     )}
                   />
-               </div>
-            </div>
+               </form>
+            </Form>
             <DialogFooter>
-               <Button variant='outline' className='rounded-full' onClick={close}>
+               <Button variant='outline' className='rounded-full' onClick={onClose}>
                   Cancel
                </Button>
                <Button
+                  type='submit'
+                  form='leave-type-form'
                   className='rounded-full'
-                  disabled={!type || !nameOk || !allowanceOk || save.isPending}
-                  onClick={() =>
-                     type &&
-                     save.mutate({
-                        id: type.id,
-                        name: form.name.trim(),
-                        yearlyAllowance: form.unlimited ? null : allowance,
-                        active: form.active,
-                     })
-                  }
+                  disabled={!type || save.isPending}
                >
                   {save.isPending && <Loader2 className='animate-spin' />}
                   Save
@@ -429,6 +521,13 @@ function LeaveTypes() {
 const weekday = (iso: string) =>
    new Date(`${iso}T00:00:00Z`).toLocaleDateString('en', { weekday: 'long', timeZone: 'UTC' });
 
+/** Mirrors `settings.saveHoliday`. */
+const holidaySchema = z.object({
+   date: z.iso.date('Pick the date of the holiday.'),
+   name: z.string().trim().min(2, 'Name the holiday').max(80, 'At most 80 characters.'),
+});
+type HolidayValues = z.infer<typeof holidaySchema>;
+
 function HolidayDialog({
    holiday,
    onClose,
@@ -439,13 +538,15 @@ function HolidayDialog({
 }) {
    const trpc = useTRPC();
    const refresh = useRefresh();
-   const [form, setForm] = useState({ date: '', name: '' });
-   const [shownFor, setShownFor] = useState<Holiday | null | undefined>(undefined);
-   if (holiday !== shownFor) {
-      setShownFor(holiday);
+   const form = useForm<HolidayValues>({
+      resolver: zodResolver(holidaySchema),
+      defaultValues: { date: '', name: '' },
+   });
+   // Opening it (for a holiday, or empty for a new one) starts from that holiday's values.
+   useEffect(() => {
       if (holiday !== undefined)
-         setForm(holiday ? { date: holiday.date, name: holiday.name } : { date: '', name: '' });
-   }
+         form.reset(holiday ? { date: holiday.date, name: holiday.name } : { date: '', name: '' });
+   }, [holiday, form]);
    const save = useMutation(
       trpc.settings.saveHoliday.mutationOptions({
          onSuccess: () => {
@@ -465,49 +566,56 @@ function HolidayDialog({
                   Nobody is expected at work, and leave requests don’t count the day.
                </DialogDescription>
             </DialogHeader>
-            <form
-               id='holiday-form'
-               className='flex flex-col gap-4'
-               onSubmit={(e) => {
-                  e.preventDefault();
-                  if (!form.date) {
-                     toast.error('Pick the date of the holiday.');
-                     return;
-                  }
-                  save.mutate({ id: holiday?.id, date: form.date, name: form.name.trim() });
-               }}
-            >
-               <div className='flex flex-col gap-2'>
-                  <Label htmlFor='holiday-date'>Date</Label>
-                  <DatePicker
-                     id='holiday-date'
-                     value={form.date}
-                     onChange={(v) => setForm((f) => ({ ...f, date: v }))}
+            <Form {...form}>
+               <form
+                  id='holiday-form'
+                  className='flex flex-col gap-4'
+                  onSubmit={form.handleSubmit((v) => save.mutate({ id: holiday?.id, ...v }))}
+               >
+                  <FormField
+                     control={form.control}
+                     name='date'
+                     render={({ field, fieldState }) => (
+                        <FormItem>
+                           <Label htmlFor='holiday-date'>Date</Label>
+                           <FormControl>
+                              <DatePicker
+                                 id='holiday-date'
+                                 invalid={!!fieldState.error}
+                                 value={field.value}
+                                 onChange={field.onChange}
+                                 onBlur={field.onBlur}
+                              />
+                           </FormControl>
+                           <FormMessage />
+                        </FormItem>
+                     )}
                   />
-               </div>
-               <div className='flex flex-col gap-2'>
-                  <Label htmlFor='holiday-name'>Name</Label>
-                  <Input
-                     id='holiday-name'
-                     required
-                     minLength={2}
-                     maxLength={80}
-                     placeholder='e.g. Victory Day'
-                     value={form.name}
-                     onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
+                  <FormField
+                     control={form.control}
+                     name='name'
+                     render={({ field }) => (
+                        <FormItem>
+                           <Label htmlFor='holiday-name'>Name</Label>
+                           <FormControl>
+                              <Input
+                                 id='holiday-name'
+                                 maxLength={80}
+                                 placeholder='e.g. Victory Day'
+                                 {...field}
+                              />
+                           </FormControl>
+                           <FormMessage />
+                        </FormItem>
+                     )}
                   />
-               </div>
-            </form>
+               </form>
+            </Form>
             <DialogFooter>
                <Button variant='outline' className='rounded-full' onClick={onClose}>
                   Cancel
                </Button>
-               <Button
-                  type='submit'
-                  form='holiday-form'
-                  className='rounded-full'
-                  disabled={save.isPending || !form.date}
-               >
+               <Button type='submit' form='holiday-form' className='rounded-full' disabled={save.isPending}>
                   {save.isPending && <Loader2 className='animate-spin' />}
                   {holiday ? 'Save' : 'Add holiday'}
                </Button>
@@ -671,20 +779,75 @@ function Holidays() {
 
 /* ---------------------------------------------------------------------------------------------- */
 
+/** Mirrors `payroll.updateSettings`. */
+const payrollSchema = z.object({
+   latesPerDay: numberText(
+      'Enter 0 to never deduct lates.',
+      z.coerce
+         .number<string>()
+         .int('Late arrivals must be a whole number from 0 to 31.')
+         .min(0, 'Late arrivals must be a whole number from 0 to 31.')
+         .max(31, 'Late arrivals must be a whole number from 0 to 31.'),
+   ),
+   deductAbsence: z.boolean(),
+   pfPercent: numberText(
+      'Enter 0 for no provident fund.',
+      z.coerce
+         .number<string>()
+         .min(0, 'Provident fund must be 0–50%.')
+         .max(50, 'Provident fund must be 0–50%.'),
+   ),
+   dayBasis: z.enum(['calendar', 'working']),
+   loanMaxMultiple: numberText(
+      'Enter 0 to turn loans off.',
+      z.coerce
+         .number<string>()
+         .min(0, 'Largest loan must be 0–24 × monthly gross.')
+         .max(24, 'Largest loan must be 0–24 × monthly gross.'),
+   ),
+   loanMaxInstallments: numberText(
+      'Enter the most instalments.',
+      z.coerce
+         .number<string>()
+         .int('Instalments must be a whole number from 1 to 60.')
+         .min(1, 'Instalments must be a whole number from 1 to 60.')
+         .max(60, 'Instalments must be a whole number from 1 to 60.'),
+   ),
+   advanceMaxPercent: numberText(
+      'Enter 0 to turn advances off.',
+      z.coerce
+         .number<string>()
+         .int('Largest advance must be a whole number from 0 to 100%.')
+         .min(0, 'Largest advance must be a whole number from 0 to 100%.')
+         .max(100, 'Largest advance must be a whole number from 0 to 100%.'),
+   ),
+   loanInterestPercent: numberText(
+      'Enter 0 for interest-free loans.',
+      z.coerce
+         .number<string>()
+         .min(0, 'Loan interest must be 0–50% a year.')
+         .max(50, 'Loan interest must be 0–50% a year.'),
+   ),
+});
+
+const payrollValues = (p: PayrollSettings): z.input<typeof payrollSchema> => ({
+   latesPerDay: String(p.latesPerDay),
+   deductAbsence: p.deductAbsence,
+   pfPercent: String(p.pfPercent),
+   dayBasis: p.dayBasis,
+   loanMaxMultiple: String(p.loanMaxMultiple),
+   loanMaxInstallments: String(p.loanMaxInstallments),
+   advanceMaxPercent: String(p.advanceMaxPercent),
+   loanInterestPercent: String(p.loanInterestPercent),
+});
+
 function PayrollForm({ initial }: { initial: PayrollSettings }) {
    const trpc = useTRPC();
    const queryClient = useQueryClient();
-   const blank = {
-      ...initial,
-      latesPerDay: String(initial.latesPerDay),
-      pfPercent: String(initial.pfPercent),
-      loanMaxMultiple: String(initial.loanMaxMultiple),
-      loanMaxInstallments: String(initial.loanMaxInstallments),
-      advanceMaxPercent: String(initial.advanceMaxPercent),
-      loanInterestPercent: String(initial.loanInterestPercent),
-   };
-   const [form, setForm] = useState(blank);
-   const set = (patch: Partial<typeof form>) => setForm((f) => ({ ...f, ...patch }));
+   const form = useForm<z.input<typeof payrollSchema>, unknown, z.output<typeof payrollSchema>>({
+      resolver: zodResolver(payrollSchema),
+      defaultValues: payrollValues(initial),
+   });
    const save = useMutation(
       trpc.payroll.updateSettings.mutationOptions({
          onSuccess: () => {
@@ -694,228 +857,231 @@ function PayrollForm({ initial }: { initial: PayrollSettings }) {
          onError: (e) => toast.error(e.message),
       }),
    );
-   const lates = Number(form.latesPerDay);
-   const pf = Number(form.pfPercent);
-   const loanMultiple = Number(form.loanMaxMultiple);
-   const loanInstallments = Number(form.loanMaxInstallments);
-   const advancePercent = Number(form.advanceMaxPercent);
-   const interest = Number(form.loanInterestPercent);
-   const problems = [
-      (!Number.isInteger(lates) || lates < 0 || lates > 31) &&
-         'Late arrivals must be a whole number from 0 to 31.',
-      (!Number.isFinite(pf) || pf < 0 || pf > 50) && 'Provident fund must be 0–50%.',
-      (form.loanMaxMultiple === '' ||
-         !Number.isFinite(loanMultiple) ||
-         loanMultiple < 0 ||
-         loanMultiple > 24) &&
-         'Largest loan must be 0–24 × monthly gross.',
-      (!Number.isInteger(loanInstallments) || loanInstallments < 1 || loanInstallments > 60) &&
-         'Instalments must be a whole number from 1 to 60.',
-      (form.advanceMaxPercent === '' ||
-         !Number.isInteger(advancePercent) ||
-         advancePercent < 0 ||
-         advancePercent > 100) &&
-         'Largest advance must be a whole number from 0 to 100%.',
-      (form.loanInterestPercent === '' || !Number.isFinite(interest) || interest < 0 || interest > 50) &&
-         'Loan interest must be 0–50% a year.',
-   ].filter((p): p is string => typeof p === 'string');
-   const dirty =
-      lates !== initial.latesPerDay ||
-      pf !== initial.pfPercent ||
-      form.deductAbsence !== initial.deductAbsence ||
-      form.dayBasis !== initial.dayBasis ||
-      loanMultiple !== initial.loanMaxMultiple ||
-      loanInstallments !== initial.loanMaxInstallments ||
-      advancePercent !== initial.advanceMaxPercent ||
-      interest !== initial.loanInterestPercent;
+   const dirty = form.formState.isDirty;
+   // Live values for the hints under the fields.
+   const lates = Number(form.watch('latesPerDay'));
+   const loanMultiple = Number(form.watch('loanMaxMultiple'));
+   const advancePercent = Number(form.watch('advanceMaxPercent'));
+   const interest = Number(form.watch('loanInterestPercent'));
    const BASES = [
       { value: 'calendar', title: 'Calendar days', hint: 'Gross ÷ days in the month' },
       { value: 'working', title: 'Working days', hint: 'Gross ÷ the month’s working days' },
    ] as const;
 
    return (
-      <Card className='gap-6 rounded-2xl p-6 shadow-soft ring-border'>
-         <div className='grid gap-6 md:grid-cols-2'>
-            <div className='flex flex-col gap-2'>
-               <Label htmlFor='lates-per-day'>Deduct one day for every N late arrivals</Label>
-               <Input
-                  id='lates-per-day'
-                  type='number'
-                  min={0}
-                  max={31}
-                  value={form.latesPerDay}
-                  onChange={(e) => set({ latesPerDay: e.target.value })}
-               />
-               <p className='text-xs text-muted-foreground'>
-                  {lates > 0
-                     ? `Every ${lates} late arrivals in a month cost one day’s pay.`
-                     : '0 = late arrivals are never deducted.'}
-               </p>
-            </div>
-            <div className='flex flex-col gap-2'>
-               <Label htmlFor='pf-percent'>Provident fund (% of basic)</Label>
-               <Input
-                  id='pf-percent'
-                  type='number'
-                  min={0}
-                  max={50}
-                  step={0.5}
-                  value={form.pfPercent}
-                  onChange={(e) => set({ pfPercent: e.target.value })}
-               />
-               <p className='text-xs text-muted-foreground'>0 = no provident fund deduction.</p>
-            </div>
-         </div>
-
-         <div className='flex items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-sm font-medium'>
-            <span>
-               <Label htmlFor='deduct-absence'>Deduct unauthorised absences</Label>
-               <span className='block text-xs font-normal text-muted-foreground'>
-                  One day’s pay for each working day missed without approved leave.
-               </span>
-            </span>
-            <Switch
-               id='deduct-absence'
-               checked={form.deductAbsence}
-               onCheckedChange={(v) => set({ deductAbsence: v })}
-            />
-         </div>
-
-         <fieldset className='flex flex-col gap-2'>
-            <legend className='mb-2 text-sm font-medium'>One day’s pay</legend>
-            <div className='grid gap-2 sm:grid-cols-2'>
-               {BASES.map((b) => (
-                  <button
-                     key={b.value}
-                     type='button'
-                     aria-pressed={form.dayBasis === b.value}
-                     onClick={() => set({ dayBasis: b.value })}
-                     className={cn(
-                        'rounded-xl border px-4 py-3 text-left transition-colors',
-                        form.dayBasis === b.value
-                           ? 'border-primary bg-primary/8 ring-1 ring-primary'
-                           : 'bg-card hover:bg-muted',
-                     )}
-                  >
-                     <span className='block text-sm font-semibold'>{b.title}</span>
-                     <span className='block text-xs text-muted-foreground'>{b.hint}</span>
-                  </button>
-               ))}
-            </div>
-            <p className='text-xs text-muted-foreground'>
-               Used for unpaid leave, absences and late-arrival deductions.
-            </p>
-         </fieldset>
-
-         <fieldset className='flex flex-col gap-3'>
-            <legend className='mb-2 text-sm font-medium'>Loans and advances</legend>
-            <div className='grid gap-6 md:grid-cols-2'>
-               <div className='flex flex-col gap-2'>
-                  <Label htmlFor='loan-multiple'>Largest loan (× monthly gross)</Label>
-                  <Input
-                     id='loan-multiple'
-                     type='number'
-                     min={0}
-                     max={24}
-                     step={0.5}
-                     value={form.loanMaxMultiple}
-                     onChange={(e) => set({ loanMaxMultiple: e.target.value })}
-                  />
-                  <p className='text-xs text-muted-foreground'>
-                     {loanMultiple > 0
-                        ? `Employees can borrow up to ${loanMultiple}× their monthly gross.`
-                        : '0 turns salary loans off.'}
-                  </p>
-               </div>
-               <div className='flex flex-col gap-2'>
-                  <Label htmlFor='loan-installments'>Most monthly instalments</Label>
-                  <Input
-                     id='loan-installments'
-                     type='number'
-                     min={1}
-                     max={60}
-                     value={form.loanMaxInstallments}
-                     onChange={(e) => set({ loanMaxInstallments: e.target.value })}
-                  />
-                  <p className='text-xs text-muted-foreground'>
-                     Repaid from payroll; one instalment is at most half the gross pay.
-                  </p>
-               </div>
-               <div className='flex flex-col gap-2'>
-                  <Label htmlFor='advance-percent-max'>Largest salary advance (% of monthly gross)</Label>
-                  <Input
-                     id='advance-percent-max'
-                     type='number'
-                     min={0}
-                     max={100}
-                     value={form.advanceMaxPercent}
-                     onChange={(e) => set({ advanceMaxPercent: e.target.value })}
-                  />
-                  <p className='text-xs text-muted-foreground'>
-                     {advancePercent > 0
-                        ? `Up to ${advancePercent}% of a month’s salary early, deducted in full from that month’s pay.`
-                        : '0 turns salary advances off.'}
-                  </p>
-               </div>
-               <div className='flex flex-col gap-2'>
-                  <Label htmlFor='loan-interest'>Yearly interest on loans (%)</Label>
-                  <Input
-                     id='loan-interest'
-                     type='number'
-                     min={0}
-                     max={50}
-                     step={0.5}
-                     value={form.loanInterestPercent}
-                     onChange={(e) => set({ loanInterestPercent: e.target.value })}
-                  />
-                  <p className='text-xs text-muted-foreground'>
-                     {interest > 0
-                        ? `Flat ${interest}% a year on the amount borrowed, spread over the instalments. Applies to new loans only.`
-                        : '0 = interest-free. Applies to new loans only; advances never carry interest.'}
-                  </p>
-               </div>
-            </div>
-         </fieldset>
-
-         <p className='rounded-xl bg-muted/60 px-4 py-3 text-sm text-muted-foreground'>
-            Changes apply to drafts when they’re recalculated; finalized payrolls don’t change.
-         </p>
-
-         {problems.length > 0 && (
-            <ul className='rounded-xl bg-destructive/10 px-4 py-3 text-sm text-destructive'>
-               {problems.map((p) => (
-                  <li key={p}>{p}</li>
-               ))}
-            </ul>
-         )}
-
-         <div className='flex gap-2'>
-            <Button
-               className='rounded-full'
-               disabled={!dirty || problems.length > 0 || save.isPending}
-               onClick={() =>
-                  save.mutate({
-                     latesPerDay: lates,
-                     deductAbsence: form.deductAbsence,
-                     pfPercent: pf,
-                     dayBasis: form.dayBasis,
-                     loanMaxMultiple: loanMultiple,
-                     loanMaxInstallments: loanInstallments,
-                     advanceMaxPercent: advancePercent,
-                     loanInterestPercent: interest,
-                  })
-               }
+      <Form {...form}>
+         <Card className='gap-6 rounded-2xl p-6 shadow-soft ring-border'>
+            <form
+               id='payroll-rules-form'
+               className='contents'
+               onSubmit={form.handleSubmit((v) => save.mutate(v))}
             >
-               {save.isPending && <Loader2 className='animate-spin' />}
-               Save payroll rules
-            </Button>
-            {dirty && (
-               <Button variant='ghost' className='rounded-full' onClick={() => setForm(blank)}>
-                  Discard changes
-               </Button>
-            )}
-         </div>
-      </Card>
+               <div className='grid gap-6 md:grid-cols-2'>
+                  <FormField
+                     control={form.control}
+                     name='latesPerDay'
+                     render={({ field }) => (
+                        <FormItem>
+                           <Label htmlFor='lates-per-day'>Deduct one day for every N late arrivals</Label>
+                           <FormControl>
+                              <Input id='lates-per-day' type='number' min={0} max={31} {...field} />
+                           </FormControl>
+                           <p className='text-xs text-muted-foreground'>
+                              {lates > 0
+                                 ? `Every ${lates} late arrivals in a month cost one day’s pay.`
+                                 : '0 = late arrivals are never deducted.'}
+                           </p>
+                           <FormMessage />
+                        </FormItem>
+                     )}
+                  />
+                  <FormField
+                     control={form.control}
+                     name='pfPercent'
+                     render={({ field }) => (
+                        <FormItem>
+                           <Label htmlFor='pf-percent'>Provident fund (% of basic)</Label>
+                           <FormControl>
+                              <Input id='pf-percent' type='number' min={0} max={50} step={0.5} {...field} />
+                           </FormControl>
+                           <p className='text-xs text-muted-foreground'>0 = no provident fund deduction.</p>
+                           <FormMessage />
+                        </FormItem>
+                     )}
+                  />
+               </div>
+
+               <FormField
+                  control={form.control}
+                  name='deductAbsence'
+                  render={({ field }) => (
+                     <FormItem className='flex-row items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-sm font-medium'>
+                        <span>
+                           <Label htmlFor='deduct-absence'>Deduct unauthorised absences</Label>
+                           <span className='block text-xs font-normal text-muted-foreground'>
+                              One day’s pay for each working day missed without approved leave.
+                           </span>
+                        </span>
+                        <FormControl>
+                           <Switch
+                              id='deduct-absence'
+                              checked={field.value}
+                              onCheckedChange={field.onChange}
+                           />
+                        </FormControl>
+                     </FormItem>
+                  )}
+               />
+
+               <FormField
+                  control={form.control}
+                  name='dayBasis'
+                  render={({ field }) => (
+                     <FormItem className='gap-0'>
+                        <fieldset className='flex flex-col gap-2'>
+                           <legend className='mb-2 text-sm font-medium'>One day’s pay</legend>
+                           <div className='grid gap-2 sm:grid-cols-2'>
+                              {BASES.map((b) => (
+                                 <button
+                                    key={b.value}
+                                    type='button'
+                                    aria-pressed={field.value === b.value}
+                                    onClick={() => field.onChange(b.value)}
+                                    className={cn(
+                                       'rounded-xl border px-4 py-3 text-left transition-colors',
+                                       field.value === b.value
+                                          ? 'border-primary bg-primary/8 ring-1 ring-primary'
+                                          : 'bg-card hover:bg-muted',
+                                    )}
+                                 >
+                                    <span className='block text-sm font-semibold'>{b.title}</span>
+                                    <span className='block text-xs text-muted-foreground'>{b.hint}</span>
+                                 </button>
+                              ))}
+                           </div>
+                           <p className='text-xs text-muted-foreground'>
+                              Used for unpaid leave, absences and late-arrival deductions.
+                           </p>
+                        </fieldset>
+                     </FormItem>
+                  )}
+               />
+
+               <fieldset className='flex flex-col gap-3'>
+                  <legend className='mb-2 text-sm font-medium'>Loans and advances</legend>
+                  <div className='grid gap-6 md:grid-cols-2'>
+                     <FormField
+                        control={form.control}
+                        name='loanMaxMultiple'
+                        render={({ field }) => (
+                           <FormItem>
+                              <Label htmlFor='loan-multiple'>Largest loan (× monthly gross)</Label>
+                              <FormControl>
+                                 <Input
+                                    id='loan-multiple'
+                                    type='number'
+                                    min={0}
+                                    max={24}
+                                    step={0.5}
+                                    {...field}
+                                 />
+                              </FormControl>
+                              <p className='text-xs text-muted-foreground'>
+                                 {loanMultiple > 0
+                                    ? `Employees can borrow up to ${loanMultiple}× their monthly gross.`
+                                    : '0 turns salary loans off.'}
+                              </p>
+                              <FormMessage />
+                           </FormItem>
+                        )}
+                     />
+                     <FormField
+                        control={form.control}
+                        name='loanMaxInstallments'
+                        render={({ field }) => (
+                           <FormItem>
+                              <Label htmlFor='loan-installments'>Most monthly instalments</Label>
+                              <FormControl>
+                                 <Input id='loan-installments' type='number' min={1} max={60} {...field} />
+                              </FormControl>
+                              <p className='text-xs text-muted-foreground'>
+                                 Repaid from payroll; one instalment is at most half the gross pay.
+                              </p>
+                              <FormMessage />
+                           </FormItem>
+                        )}
+                     />
+                     <FormField
+                        control={form.control}
+                        name='advanceMaxPercent'
+                        render={({ field }) => (
+                           <FormItem>
+                              <Label htmlFor='advance-percent-max'>
+                                 Largest salary advance (% of monthly gross)
+                              </Label>
+                              <FormControl>
+                                 <Input id='advance-percent-max' type='number' min={0} max={100} {...field} />
+                              </FormControl>
+                              <p className='text-xs text-muted-foreground'>
+                                 {advancePercent > 0
+                                    ? `Up to ${advancePercent}% of a month’s salary early, deducted in full from that month’s pay.`
+                                    : '0 turns salary advances off.'}
+                              </p>
+                              <FormMessage />
+                           </FormItem>
+                        )}
+                     />
+                     <FormField
+                        control={form.control}
+                        name='loanInterestPercent'
+                        render={({ field }) => (
+                           <FormItem>
+                              <Label htmlFor='loan-interest'>Yearly interest on loans (%)</Label>
+                              <FormControl>
+                                 <Input
+                                    id='loan-interest'
+                                    type='number'
+                                    min={0}
+                                    max={50}
+                                    step={0.5}
+                                    {...field}
+                                 />
+                              </FormControl>
+                              <p className='text-xs text-muted-foreground'>
+                                 {interest > 0
+                                    ? `Flat ${interest}% a year on the amount borrowed, spread over the instalments. Applies to new loans only.`
+                                    : '0 = interest-free. Applies to new loans only; advances never carry interest.'}
+                              </p>
+                              <FormMessage />
+                           </FormItem>
+                        )}
+                     />
+                  </div>
+               </fieldset>
+
+               <p className='rounded-xl bg-muted/60 px-4 py-3 text-sm text-muted-foreground'>
+                  Changes apply to drafts when they’re recalculated; finalized payrolls don’t change.
+               </p>
+
+               <div className='flex gap-2'>
+                  <Button type='submit' className='rounded-full' disabled={!dirty || save.isPending}>
+                     {save.isPending && <Loader2 className='animate-spin' />}
+                     Save payroll rules
+                  </Button>
+                  {dirty && (
+                     <Button
+                        type='button'
+                        variant='ghost'
+                        className='rounded-full'
+                        onClick={() => form.reset(payrollValues(initial))}
+                     >
+                        Discard changes
+                     </Button>
+                  )}
+               </div>
+            </form>
+         </Card>
+      </Form>
    );
 }
 

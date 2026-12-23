@@ -6,6 +6,7 @@ import { leaveRouter } from './routers/leave';
 import { loanRouter } from './routers/loan';
 import { notificationRouter } from './routers/notification';
 import { payrollRouter } from './routers/payroll';
+import { platformRouter } from './routers/platform';
 import { recordsRouter } from './routers/records';
 import { reportRouter } from './routers/report';
 import { settingsRouter } from './routers/settings';
@@ -22,6 +23,7 @@ export const appRouter = createTRPCRouter({
    report: reportRouter,
    payroll: payrollRouter,
    loan: loanRouter,
+   platform: platformRouter,
 });
 
 export type AppRouter = typeof appRouter;

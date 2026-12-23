@@ -71,10 +71,58 @@ const timestamps = {
       .$onUpdate(() => new Date()),
 };
 
+// ---------------------------------------------------------------------------------------------
+// Tenancy: every company is an organization; people belong to it through `member`.
+// ---------------------------------------------------------------------------------------------
+
+/** A company using the HRIS. Everything company-level hangs off it (directly or via employee). */
+export const organization = pgTable(
+   'organization',
+   {
+      id: serial().primaryKey(),
+      name: text().notNull(),
+      /** URL-safe unique handle, e.g. "acme". */
+      slug: text().notNull(),
+      /** The public demo company: the only one the nightly reset touches. */
+      isDemo: boolean().notNull().default(false),
+      ...timestamps,
+   },
+   (t) => [uniqueIndex('organization_slug_idx').on(t.slug)],
+);
+
+export const memberRoleEnum = pgEnum('member_role', ['hr', 'employee']);
+
+/** A sign-in account's role in one company (HR or employee). One account can be in several. */
+export const member = pgTable(
+   'member',
+   {
+      id: serial().primaryKey(),
+      organizationId: integer()
+         .notNull()
+         .references(() => organization.id, { onDelete: 'cascade' }),
+      userId: text()
+         .notNull()
+         .references(() => user.id, { onDelete: 'cascade' }),
+      role: memberRoleEnum().notNull().default('employee'),
+      ...timestamps,
+   },
+   (t) => [
+      uniqueIndex('member_org_user_idx').on(t.organizationId, t.userId),
+      index('member_user_idx').on(t.userId),
+   ],
+);
+
+/** The owning company of a row. */
+const companyId = () =>
+   integer()
+      .notNull()
+      .references(() => organization.id, { onDelete: 'cascade' });
+
 export const employee = pgTable(
    'employee',
    {
       id: serial().primaryKey(),
+      organizationId: companyId(),
       /** Sign-in account, if the employee has one. */
       userId: text().references(() => user.id, { onDelete: 'set null' }),
       employeeCode: text().notNull(),
@@ -120,8 +168,9 @@ export const employee = pgTable(
       ...timestamps,
    },
    (t) => [
-      uniqueIndex('employee_code_idx').on(t.employeeCode),
-      uniqueIndex('employee_user_idx').on(t.userId),
+      uniqueIndex('employee_code_idx').on(t.organizationId, t.employeeCode),
+      index('employee_org_idx').on(t.organizationId),
+      uniqueIndex('employee_user_idx').on(t.organizationId, t.userId),
       index('employee_department_idx').on(t.department),
       index('employee_manager_idx').on(t.managerId),
    ],
@@ -322,7 +371,10 @@ export const leaveStatusEnum = pgEnum('leave_status', values(LEAVE_STATUSES));
 
 /** Company rules HR can change (single row, id = 1). Times are local to `timezone`. */
 export const orgSetting = pgTable('org_setting', {
-   id: smallint().primaryKey(),
+   /** One row per company. */
+   organizationId: integer()
+      .primaryKey()
+      .references(() => organization.id, { onDelete: 'cascade' }),
    /** Working days, 0 = Sunday … 6 = Saturday. */
    workDays: smallint().array().notNull(),
    /** Office hours, "HH:MM". */
@@ -357,6 +409,7 @@ export const leaveType = pgTable(
    'leave_type',
    {
       id: serial().primaryKey(),
+      organizationId: companyId(),
       code: text().notNull(),
       name: text().notNull(),
       /** Days per calendar year; null = no limit (e.g. unpaid). */
@@ -370,18 +423,19 @@ export const leaveType = pgTable(
       sortOrder: smallint().notNull().default(0),
       ...timestamps,
    },
-   (t) => [uniqueIndex('leave_type_code_idx').on(t.code)],
+   (t) => [uniqueIndex('leave_type_code_idx').on(t.organizationId, t.code)],
 );
 
 export const holiday = pgTable(
    'holiday',
    {
       id: serial().primaryKey(),
+      organizationId: companyId(),
       date: date({ mode: 'string' }).notNull(),
       name: text().notNull(),
       ...timestamps,
    },
-   (t) => [uniqueIndex('holiday_date_idx').on(t.date)],
+   (t) => [uniqueIndex('holiday_date_idx').on(t.organizationId, t.date)],
 );
 
 /** One row per employee per local working date. */
@@ -464,6 +518,7 @@ export const notification = pgTable(
    'notification',
    {
       id: serial().primaryKey(),
+      organizationId: companyId(),
       userId: text()
          .notNull()
          .references(() => user.id, { onDelete: 'cascade' }),
@@ -480,7 +535,7 @@ export const notification = pgTable(
    },
    (t) => [
       index('notification_user_created_idx').on(t.userId, t.createdAt),
-      uniqueIndex('notification_user_dedupe_idx').on(t.userId, t.dedupeKey),
+      uniqueIndex('notification_user_dedupe_idx').on(t.userId, t.organizationId, t.dedupeKey),
    ],
 );
 
@@ -524,6 +579,7 @@ export const payrollRun = pgTable(
    'payroll_run',
    {
       id: serial().primaryKey(),
+      organizationId: companyId(),
       /** "YYYY-MM" */
       month: text().notNull(),
       status: payrollStatusEnum().notNull().default('draft'),
@@ -531,7 +587,7 @@ export const payrollRun = pgTable(
       finalizedById: integer().references(() => employee.id, { onDelete: 'set null' }),
       ...timestamps,
    },
-   (t) => [uniqueIndex('payroll_run_month_idx').on(t.month)],
+   (t) => [uniqueIndex('payroll_run_month_idx').on(t.organizationId, t.month)],
 );
 
 export type PayLine = {

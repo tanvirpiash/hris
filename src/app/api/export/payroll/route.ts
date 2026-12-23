@@ -1,10 +1,12 @@
 import { PassThrough, Readable } from 'node:stream';
-import { asc, eq } from 'drizzle-orm';
+import { TRPCError } from '@trpc/server';
+import { and, asc, eq } from 'drizzle-orm';
 import ExcelJS from 'exceljs';
 import { headers } from 'next/headers';
 import { auth } from '@/lib/auth';
+import { inRequestScope } from '@/server/api/request-scope';
 import { DEPARTMENTS, label } from '@/lib/options';
-import { viewerOf } from '@/server/api/access';
+import { orgFromCookieHeader, requireOrg, viewerOf } from '@/server/api/access';
 import { db } from '@/server/db';
 import { payrollRun, payslip } from '@/server/db/schema';
 
@@ -17,14 +19,26 @@ const amountOf = (lines: { label: string; amount: number }[], l: string) =>
    lines.find((x) => x.label === l)?.amount ?? 0;
 
 /** HR: a month's payroll as Excel (one row per payslip, plus a summary sheet). */
-export async function GET(request: Request) {
+async function handleGET(request: Request) {
    const session = await auth.api.getSession({ headers: await headers() });
    if (!session) return new Response('Unauthorized', { status: 401 });
-   if (!(await viewerOf(session.user)).isHr) return new Response('Forbidden', { status: 403 });
+   let viewer;
+   try {
+      viewer = requireOrg(await viewerOf(session.user, orgFromCookieHeader(request.headers.get('cookie'))));
+   } catch (err) {
+      if (err instanceof TRPCError) return new Response('Forbidden', { status: 403 });
+      throw err;
+   }
+   if (!viewer.isHr) return new Response('Forbidden', { status: 403 });
 
    const month = new URL(request.url).searchParams.get('month') ?? '';
    if (!MONTH.test(month)) return new Response('Pick a month (YYYY-MM)', { status: 400 });
-   const [run] = await db.select().from(payrollRun).where(eq(payrollRun.month, month)).limit(1);
+   // The viewer's company's run for that month (every company has its own "2026-12").
+   const [run] = await db
+      .select()
+      .from(payrollRun)
+      .where(and(eq(payrollRun.organizationId, viewer.orgId), eq(payrollRun.month, month)))
+      .limit(1);
    if (!run) return new Response('No payroll for that month', { status: 404 });
    const slips = await db
       .select()
@@ -134,4 +148,9 @@ export async function GET(request: Request) {
          'Cache-Control': 'no-store',
       },
    });
+}
+
+/** Runs inside the caller's company scope: Postgres row-level security applies to every query. */
+export async function GET(request: Request) {
+   return inRequestScope(request, () => handleGET(request));
 }

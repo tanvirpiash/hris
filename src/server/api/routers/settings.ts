@@ -33,9 +33,14 @@ function isTimeZone(tz: string) {
    }
 }
 
-/** Company rules, leave types and holidays: HR reads and edits; everyone may read the rules. */
+const notFound = (what: string) => new TRPCError({ code: 'NOT_FOUND', message: `${what} not found.` });
+
+/**
+ * Company rules, leave types and holidays of the viewer's company: HR reads and edits; everyone
+ * may read the rules. Rows from another company are "not found".
+ */
 export const settingsRouter = createTRPCRouter({
-   rules: viewerProcedure.query(() => loadRules()),
+   rules: viewerProcedure.query(({ ctx }) => loadRules(ctx.viewer.orgId)),
 
    updateRules: viewerProcedure.input(rulesInput).mutation(async ({ ctx, input }) => {
       assertHr(ctx.viewer, 'Only HR can change work rules.');
@@ -45,14 +50,18 @@ export const settingsRouter = createTRPCRouter({
       const values = { ...input, workDays: [...new Set(input.workDays)].toSorted((a, b) => a - b) };
       await db
          .insert(orgSetting)
-         .values({ id: 1, ...values })
-         .onConflictDoUpdate({ target: orgSetting.id, set: values });
+         .values({ organizationId: ctx.viewer.orgId, ...values })
+         .onConflictDoUpdate({ target: orgSetting.organizationId, set: values });
       return { ok: true };
    }),
 
    leaveTypes: viewerProcedure.query(async ({ ctx }) => {
       assertHr(ctx.viewer, 'Only HR can manage leave types.');
-      return db.select().from(leaveType).orderBy(asc(leaveType.sortOrder));
+      return db
+         .select()
+         .from(leaveType)
+         .where(eq(leaveType.organizationId, ctx.viewer.orgId))
+         .orderBy(asc(leaveType.sortOrder));
    }),
 
    updateLeaveType: viewerProcedure
@@ -67,17 +76,28 @@ export const settingsRouter = createTRPCRouter({
       .mutation(async ({ ctx, input }) => {
          assertHr(ctx.viewer, 'Only HR can manage leave types.');
          const { id: typeId, ...set } = input;
-         await db.update(leaveType).set(set).where(eq(leaveType.id, typeId));
+         const [row] = await db
+            .update(leaveType)
+            .set(set)
+            .where(and(eq(leaveType.id, typeId), eq(leaveType.organizationId, ctx.viewer.orgId)))
+            .returning({ id: leaveType.id });
+         if (!row) throw notFound('Leave type');
          return { ok: true };
       }),
 
    holidays: viewerProcedure
       .input(z.object({ year: z.number().int().min(2000).max(2100) }))
-      .query(({ input }) =>
+      .query(({ ctx, input }) =>
          db
             .select()
             .from(holiday)
-            .where(and(gte(holiday.date, `${input.year}-01-01`), lte(holiday.date, `${input.year}-12-31`)))
+            .where(
+               and(
+                  eq(holiday.organizationId, ctx.viewer.orgId),
+                  gte(holiday.date, `${input.year}-01-01`),
+                  lte(holiday.date, `${input.year}-12-31`),
+               ),
+            )
             .orderBy(asc(holiday.date)),
       ),
 
@@ -91,26 +111,37 @@ export const settingsRouter = createTRPCRouter({
       )
       .mutation(async ({ ctx, input }) => {
          assertHr(ctx.viewer, 'Only HR can manage holidays.');
+         const ours = eq(holiday.organizationId, ctx.viewer.orgId);
          const [clash] = await db
             .select({ id: holiday.id })
             .from(holiday)
-            .where(eq(holiday.date, input.date))
+            .where(and(ours, eq(holiday.date, input.date)))
             .limit(1);
          if (clash && clash.id !== input.id) {
             throw new TRPCError({ code: 'CONFLICT', message: 'There is already a holiday on that date.' });
          }
-         if (input.id)
-            await db
+         if (input.id) {
+            const [row] = await db
                .update(holiday)
                .set({ date: input.date, name: input.name })
-               .where(eq(holiday.id, input.id));
-         else await db.insert(holiday).values({ date: input.date, name: input.name });
+               .where(and(eq(holiday.id, input.id), ours))
+               .returning({ id: holiday.id });
+            if (!row) throw notFound('Holiday');
+         } else {
+            await db
+               .insert(holiday)
+               .values({ organizationId: ctx.viewer.orgId, date: input.date, name: input.name });
+         }
          return { ok: true };
       }),
 
    removeHoliday: viewerProcedure.input(z.object({ id })).mutation(async ({ ctx, input }) => {
       assertHr(ctx.viewer, 'Only HR can manage holidays.');
-      await db.delete(holiday).where(eq(holiday.id, input.id));
+      const [row] = await db
+         .delete(holiday)
+         .where(and(eq(holiday.id, input.id), eq(holiday.organizationId, ctx.viewer.orgId)))
+         .returning({ id: holiday.id });
+      if (!row) throw notFound('Holiday');
       return { ok: true };
    }),
 });

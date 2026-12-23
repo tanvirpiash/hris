@@ -12,7 +12,10 @@ import {
    Trash2,
    TriangleAlert,
 } from 'lucide-react';
+import { zodResolver } from '@hookform/resolvers/zod';
 import { useState } from 'react';
+import { useForm } from 'react-hook-form';
+import { z } from 'zod';
 import { toast } from 'sonner';
 import {
    AlertDialog,
@@ -37,8 +40,8 @@ import {
 } from '@/components/ui/dialog';
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from '@/components/ui/empty';
 import { MonthPicker } from '@/components/ui/date-picker';
+import { Form, FormControl, FormField, FormItem, FormLabel, FormMessage } from '@/components/ui/form';
 import { Input } from '@/components/ui/input';
-import { Label } from '@/components/ui/label';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
@@ -89,41 +92,24 @@ function Tiles({ items }: { items: { label: string; value: string; tone?: string
    );
 }
 
+/** Plain-label look for form labels (FormLabel defaults to a small muted style). */
+const FIELD_LABEL = 'text-sm leading-none font-medium text-foreground data-[error=true]:text-destructive';
+
+const money = z.string().trim().regex(/^\d*$/, 'Whole taka only');
+
+/** Mirrors `payroll.adjust`: whole taka, and a note whenever there's a bonus or deduction. */
+const adjustSchema = z
+   .object({ bonus: money, otherDeduction: money, note: z.string().trim().max(200) })
+   .refine((v) => !(Number(v.bonus || 0) > 0 || Number(v.otherDeduction || 0) > 0) || v.note.length > 0, {
+      path: ['note'],
+      message: 'Add a note to explain it.',
+   });
+type AdjustValues = z.infer<typeof adjustSchema>;
+
 /** Bonus / extra deduction on a draft payslip; a note is required so the payslip explains it. */
 function AdjustDialog({ slip, onClose }: { slip: Slip | null; onClose: () => void }) {
-   const trpc = useTRPC();
-   const refresh = useRefresh();
-   const [form, setForm] = useState({ bonus: '', otherDeduction: '', note: '' });
-   const [shownFor, setShownFor] = useState<number | null>(null);
-   if (slip && shownFor !== slip.id) {
-      setShownFor(slip.id);
-      setForm({
-         bonus: slip.bonus ? String(slip.bonus) : '',
-         otherDeduction: slip.otherDeduction ? String(slip.otherDeduction) : '',
-         note: slip.adjustmentNote ?? '',
-      });
-   }
-   const close = () => {
-      setShownFor(null);
-      onClose();
-   };
-   const save = useMutation(
-      trpc.payroll.adjust.mutationOptions({
-         onSuccess: () => {
-            toast.success('Payslip adjusted');
-            void refresh();
-            close();
-         },
-         onError: (e) => toast.error(e.message),
-      }),
-   );
-   const bonus = Number(form.bonus || 0);
-   const other = Number(form.otherDeduction || 0);
-   const valid = [bonus, other].every((n) => Number.isInteger(n) && n >= 0);
-   const needsNote = (bonus > 0 || other > 0) && !form.note.trim();
-
    return (
-      <Dialog open={slip !== null} onOpenChange={(o) => !o && close()}>
+      <Dialog open={slip !== null} onOpenChange={(o) => !o && onClose()}>
          <DialogContent>
             <DialogHeader>
                <DialogTitle>Adjust {slip?.name}’s pay</DialogTitle>
@@ -131,68 +117,118 @@ function AdjustDialog({ slip, onClose }: { slip: Slip | null; onClose: () => voi
                   A one-off bonus or deduction for this month only. It shows on their payslip with your note.
                </DialogDescription>
             </DialogHeader>
-            <div className='flex flex-col gap-4'>
-               <div className='grid grid-cols-2 gap-4'>
-                  <div className='flex flex-col gap-1.5'>
-                     <Label htmlFor='adj-bonus'>Bonus (BDT)</Label>
-                     <Input
-                        id='adj-bonus'
-                        type='number'
-                        min={0}
-                        inputMode='numeric'
-                        value={form.bonus}
-                        onChange={(e) => setForm((f) => ({ ...f, bonus: e.target.value }))}
-                     />
-                  </div>
-                  <div className='flex flex-col gap-1.5'>
-                     <Label htmlFor='adj-other'>Other deduction (BDT)</Label>
-                     <Input
-                        id='adj-other'
-                        type='number'
-                        min={0}
-                        inputMode='numeric'
-                        value={form.otherDeduction}
-                        onChange={(e) => setForm((f) => ({ ...f, otherDeduction: e.target.value }))}
-                     />
-                  </div>
-               </div>
-               <div className='flex flex-col gap-1.5'>
-                  <Label htmlFor='adj-note'>Note</Label>
-                  <Textarea
-                     id='adj-note'
-                     rows={2}
-                     maxLength={200}
-                     placeholder='e.g. Festival bonus, or salary advance repayment'
-                     value={form.note}
-                     aria-invalid={needsNote}
-                     onChange={(e) => setForm((f) => ({ ...f, note: e.target.value }))}
-                  />
-                  {needsNote && <p className='text-xs text-destructive'>Add a note to explain it.</p>}
-               </div>
-            </div>
-            <DialogFooter>
-               <Button variant='outline' className='rounded-full' onClick={close}>
-                  Cancel
-               </Button>
-               <Button
-                  className='rounded-full'
-                  disabled={!slip || !valid || needsNote || save.isPending}
-                  onClick={() =>
-                     slip &&
-                     save.mutate({
-                        slipId: slip.id,
-                        bonus,
-                        otherDeduction: other,
-                        note: form.note.trim() || undefined,
-                     })
-                  }
-               >
-                  {save.isPending && <Loader2 className='animate-spin' />}
-                  Save
-               </Button>
-            </DialogFooter>
+            {/* Keyed by slip: each payslip opens with its own saved values. */}
+            {slip && <AdjustForm key={slip.id} slip={slip} onClose={onClose} />}
          </DialogContent>
       </Dialog>
+   );
+}
+
+function AdjustForm({ slip, onClose }: { slip: Slip; onClose: () => void }) {
+   const trpc = useTRPC();
+   const refresh = useRefresh();
+   const form = useForm<AdjustValues>({
+      resolver: zodResolver(adjustSchema),
+      mode: 'onChange',
+      defaultValues: {
+         bonus: slip.bonus ? String(slip.bonus) : '',
+         otherDeduction: slip.otherDeduction ? String(slip.otherDeduction) : '',
+         note: slip.adjustmentNote ?? '',
+      },
+   });
+   const save = useMutation(
+      trpc.payroll.adjust.mutationOptions({
+         onSuccess: () => {
+            toast.success('Payslip adjusted');
+            void refresh();
+            onClose();
+         },
+         onError: (e) => toast.error(e.message),
+      }),
+   );
+   return (
+      <Form {...form}>
+         <form
+            id='adjust-form'
+            className='flex flex-col gap-4'
+            onSubmit={form.handleSubmit((v) =>
+               save.mutate({
+                  slipId: slip.id,
+                  bonus: Number(v.bonus || 0),
+                  otherDeduction: Number(v.otherDeduction || 0),
+                  note: v.note || undefined,
+               }),
+            )}
+         >
+            <div className='grid grid-cols-2 gap-4'>
+               <FormField
+                  control={form.control}
+                  name='bonus'
+                  render={({ field }) => (
+                     <FormItem className='gap-1.5'>
+                        <FormLabel htmlFor='adj-bonus' className={FIELD_LABEL}>
+                           Bonus (BDT)
+                        </FormLabel>
+                        <FormControl>
+                           <Input {...field} id='adj-bonus' type='number' min={0} inputMode='numeric' />
+                        </FormControl>
+                        <FormMessage className='text-xs' />
+                     </FormItem>
+                  )}
+               />
+               <FormField
+                  control={form.control}
+                  name='otherDeduction'
+                  render={({ field }) => (
+                     <FormItem className='gap-1.5'>
+                        <FormLabel htmlFor='adj-other' className={FIELD_LABEL}>
+                           Other deduction (BDT)
+                        </FormLabel>
+                        <FormControl>
+                           <Input {...field} id='adj-other' type='number' min={0} inputMode='numeric' />
+                        </FormControl>
+                        <FormMessage className='text-xs' />
+                     </FormItem>
+                  )}
+               />
+            </div>
+            <FormField
+               control={form.control}
+               name='note'
+               render={({ field }) => (
+                  <FormItem className='gap-1.5'>
+                     <FormLabel htmlFor='adj-note' className={FIELD_LABEL}>
+                        Note
+                     </FormLabel>
+                     <FormControl>
+                        <Textarea
+                           {...field}
+                           id='adj-note'
+                           rows={2}
+                           maxLength={200}
+                           placeholder='e.g. Festival bonus, or salary advance repayment'
+                        />
+                     </FormControl>
+                     <FormMessage className='text-xs' />
+                  </FormItem>
+               )}
+            />
+         </form>
+         <DialogFooter>
+            <Button variant='outline' className='rounded-full' onClick={onClose}>
+               Cancel
+            </Button>
+            <Button
+               type='submit'
+               form='adjust-form'
+               className='rounded-full'
+               disabled={!form.formState.isValid || save.isPending}
+            >
+               {save.isPending && <Loader2 className='animate-spin' />}
+               Save
+            </Button>
+         </DialogFooter>
+      </Form>
    );
 }
 

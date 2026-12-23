@@ -19,7 +19,8 @@
       "db:reset": "bun src/server/db/reset.ts",
       "db:fresh": "bun src/server/db/migrate.ts && bun src/server/db/reset.ts",
       "db:bootstrap": "bun src/server/db/bootstrap.ts",
-      "vercel-build": "bun run db:fresh && bun run build"
+      "vercel-build": "bun run db:fresh && bun run build",
+      "test:isolation": "bun --conditions=react-server scripts/isolation-test.ts"
    },
    "dependencies": {
       "@base-ui/react": "^1.10.0",

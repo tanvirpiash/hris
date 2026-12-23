@@ -9,7 +9,7 @@ import { db } from '@/server/db';
 import { employee, leaveRequest, leaveType } from '@/server/db/schema';
 import { loadHolidays, loadRules } from '@/server/workforce/data';
 import { approversOf, notify, usersOfEmployees } from '@/server/notify';
-import { assertCanApprove, assertCanSeeWork, nameOf, ownEmployeeId } from '../access';
+import { assertCanApprove, assertCanSeeWork, inOrg, nameOf, ownEmployeeId } from '../access';
 import { createTRPCRouter, viewerProcedure } from '../trpc';
 
 const isoDate = z.iso.date();
@@ -39,13 +39,18 @@ async function usage(employeeId: number, year: number) {
    return { used: (t: number) => get(t, 'approved'), pending: (t: number) => get(t, 'pending') };
 }
 
-async function balancesOf(employeeId: number, year: number) {
+/** Balances per leave type of `orgId` (the employee must already be checked to be in that company). */
+async function balancesOf(orgId: number, employeeId: number, year: number) {
    const [person] = await db
       .select({ gender: employee.gender })
       .from(employee)
       .where(eq(employee.id, employeeId));
    const [types, u] = await Promise.all([
-      db.select().from(leaveType).where(eq(leaveType.active, true)).orderBy(asc(leaveType.sortOrder)),
+      db
+         .select()
+         .from(leaveType)
+         .where(and(eq(leaveType.organizationId, orgId), eq(leaveType.active, true)))
+         .orderBy(asc(leaveType.sortOrder)),
       usage(employeeId, year),
    ]);
    return types
@@ -85,8 +90,8 @@ const applyInput = z
    });
 
 /** Validates a leave request for `employeeId` and returns the working days it covers. */
-async function check(employeeId: number, input: z.output<typeof applyInput>) {
-   const rules = await loadRules();
+async function check(orgId: number, employeeId: number, input: z.output<typeof applyInput>) {
+   const rules = await loadRules(orgId);
    const year = Number(input.startDate.slice(0, 4));
    if (input.endDate.slice(0, 4) !== input.startDate.slice(0, 4)) {
       throw new TRPCError({
@@ -100,7 +105,11 @@ async function check(employeeId: number, input: z.output<typeof applyInput>) {
    if (input.startDate < earliest.toISOString().slice(0, 10)) {
       throw new TRPCError({ code: 'BAD_REQUEST', message: 'Leave can be backdated by 30 days at most.' });
    }
-   const [type] = await db.select().from(leaveType).where(eq(leaveType.id, input.leaveTypeId));
+   // The leave type must be one of this company's.
+   const [type] = await db
+      .select()
+      .from(leaveType)
+      .where(and(eq(leaveType.id, input.leaveTypeId), eq(leaveType.organizationId, orgId)));
    if (!type || !type.active) throw new TRPCError({ code: 'BAD_REQUEST', message: 'Choose a leave type.' });
    const [person] = await db
       .select({ gender: employee.gender })
@@ -112,7 +121,7 @@ async function check(employeeId: number, input: z.output<typeof applyInput>) {
          message: `${type.name} isn’t available for this employee.`,
       });
    }
-   const holidays = await loadHolidays(input.startDate, input.endDate);
+   const holidays = await loadHolidays(orgId, input.startDate, input.endDate);
    const days = leaveDays(input.startDate, input.endDate, input.halfDay, rules, holidays.set);
    if (days === 0) {
       throw new TRPCError({ code: 'BAD_REQUEST', message: 'Those dates are all weekends or holidays.' });
@@ -148,8 +157,11 @@ async function check(employeeId: number, input: z.output<typeof applyInput>) {
    return { days, type };
 }
 
-/** Someone's team: themself, their manager, colleagues with the same manager, direct reports. */
-async function teamOf(employeeId: number | null) {
+/**
+ * Someone's team inside company `orgId`: themself, their manager, colleagues with the same
+ * manager, direct reports.
+ */
+async function teamOf(orgId: number, employeeId: number | null) {
    if (!employeeId) return [];
    const [me] = await db
       .select({ managerId: employee.managerId })
@@ -160,6 +172,7 @@ async function teamOf(employeeId: number | null) {
       .from(employee)
       .where(
          and(
+            eq(employee.organizationId, orgId),
             ne(employee.status, 'resigned'),
             or(
                eq(employee.id, employeeId),
@@ -212,8 +225,12 @@ const listInput = z.object({
 });
 
 export const leaveRouter = createTRPCRouter({
-   types: viewerProcedure.query(() =>
-      db.select().from(leaveType).where(eq(leaveType.active, true)).orderBy(asc(leaveType.sortOrder)),
+   types: viewerProcedure.query(({ ctx }) =>
+      db
+         .select()
+         .from(leaveType)
+         .where(and(eq(leaveType.organizationId, ctx.viewer.orgId), eq(leaveType.active, true)))
+         .orderBy(asc(leaveType.sortOrder)),
    ),
 
    /** Allowance / used / pending / remaining per leave type for a year. */
@@ -222,9 +239,9 @@ export const leaveRouter = createTRPCRouter({
       .query(async ({ ctx, input }) => {
          const employeeId = input.employeeId ?? ownEmployeeId(ctx.viewer);
          await assertCanSeeWork(ctx.viewer, employeeId);
-         const rules = await loadRules();
+         const rules = await loadRules(ctx.viewer.orgId);
          const year = input.year ?? Number(localDate(new Date(), rules.timezone).slice(0, 4));
-         return { year, balances: await balancesOf(employeeId, year) };
+         return { year, balances: await balancesOf(ctx.viewer.orgId, employeeId, year) };
       }),
 
    /** Working days a request would take and what's left afterwards (form preview; never throws). */
@@ -241,11 +258,11 @@ export const leaveRouter = createTRPCRouter({
          const me = ownEmployeeId(ctx.viewer);
          if (!input.startDate || !input.endDate || input.endDate < input.startDate)
             return { days: 0, remaining: null };
-         const rules = await loadRules();
-         const holidays = await loadHolidays(input.startDate, input.endDate);
+         const rules = await loadRules(ctx.viewer.orgId);
+         const holidays = await loadHolidays(ctx.viewer.orgId, input.startDate, input.endDate);
          const days = leaveDays(input.startDate, input.endDate, input.halfDay, rules, holidays.set);
          const balance = input.leaveTypeId
-            ? (await balancesOf(me, Number(input.startDate.slice(0, 4)))).find(
+            ? (await balancesOf(ctx.viewer.orgId, me, Number(input.startDate.slice(0, 4)))).find(
                  (b) => b.id === input.leaveTypeId,
               )
             : undefined;
@@ -258,12 +275,13 @@ export const leaveRouter = createTRPCRouter({
 
    request: viewerProcedure.input(applyInput).mutation(async ({ ctx, input }) => {
       const me = ownEmployeeId(ctx.viewer);
-      const { days, type } = await check(me, input);
+      const { days, type } = await check(ctx.viewer.orgId, me, input);
       const [row] = await db
          .insert(leaveRequest)
          .values({ ...input, employeeId: me, days, status: 'pending' })
          .returning({ id: leaveRequest.id });
       await notify(await approversOf(me), {
+         orgId: ctx.viewer.orgId,
          kind: 'leave_requested',
          title: `${await nameOf(me)} asked for ${type.name.toLowerCase()}`,
          body: `${rangeLabel(input.startDate, input.endDate)}${input.halfDay ? ' (half day)' : ''} · ${days} day${days === 1 ? '' : 's'}. “${input.reason}”`,
@@ -303,7 +321,14 @@ export const leaveRouter = createTRPCRouter({
          }),
       )
       .mutation(async ({ ctx, input }) => {
-         const [req] = await db.select().from(leaveRequest).where(eq(leaveRequest.id, input.id)).limit(1);
+         // Only requests from people in the viewer's company exist as far as they're concerned.
+         const [found] = await db
+            .select({ req: leaveRequest })
+            .from(leaveRequest)
+            .innerJoin(employee, eq(employee.id, leaveRequest.employeeId))
+            .where(and(eq(leaveRequest.id, input.id), inOrg(ctx.viewer)))
+            .limit(1);
+         const req = found?.req;
          if (!req) throw new TRPCError({ code: 'NOT_FOUND', message: 'Request not found' });
          await assertCanApprove(ctx.viewer, req.employeeId, 'leave');
          if (req.status === 'cancelled')
@@ -340,6 +365,7 @@ export const leaveRouter = createTRPCRouter({
                .from(leaveType)
                .where(eq(leaveType.id, req.leaveTypeId));
             await notify([requesterUser], {
+               orgId: ctx.viewer.orgId,
                kind: 'leave_decided',
                title: `Your ${type?.name.toLowerCase() ?? 'leave'} was ${input.decision}`,
                body: `${rangeLabel(req.startDate, req.endDate)} · by ${await nameOf(ctx.viewer.employeeId)}${input.note ? `. “${input.note}”` : ''}`,
@@ -353,7 +379,8 @@ export const leaveRouter = createTRPCRouter({
    list: viewerProcedure.input(listInput).query(async ({ ctx, input }) => {
       const requester = alias(employee, 'requester');
       const decider = alias(employee, 'decider');
-      const where: (SQL | undefined)[] = [];
+      // Always inside the viewer's company, whatever the scope.
+      const where: (SQL | undefined)[] = [eq(requester.organizationId, ctx.viewer.orgId)];
       if (input.scope === 'mine') {
          const employeeId = input.employeeId ?? ownEmployeeId(ctx.viewer);
          await assertCanSeeWork(ctx.viewer, employeeId);
@@ -425,6 +452,7 @@ export const leaveRouter = createTRPCRouter({
          .innerJoin(requester, eq(requester.id, leaveRequest.employeeId))
          .where(
             and(
+               eq(requester.organizationId, ctx.viewer.orgId),
                eq(leaveRequest.status, 'pending'),
                ne(leaveRequest.employeeId, ctx.viewer.employeeId ?? -1),
                ctx.viewer.isHr ? undefined : eq(requester.managerId, ctx.viewer.employeeId ?? -1),
@@ -446,7 +474,7 @@ export const leaveRouter = createTRPCRouter({
       )
       .query(async ({ ctx, input }) => {
          const { start, end } = monthRange(input.month);
-         const team = ctx.viewer.isHr ? null : await teamOf(ctx.viewer.employeeId);
+         const team = ctx.viewer.isHr ? null : await teamOf(ctx.viewer.orgId, ctx.viewer.employeeId);
          const people = await db
             .select({
                id: employee.id,
@@ -458,6 +486,7 @@ export const leaveRouter = createTRPCRouter({
             .from(employee)
             .where(
                and(
+                  inOrg(ctx.viewer),
                   ne(employee.status, 'resigned'),
                   team ? inArray(employee.id, team.length ? team : [-1]) : undefined,
                   input.department ? eq(employee.department, input.department) : undefined,
@@ -467,8 +496,8 @@ export const leaveRouter = createTRPCRouter({
          const ids = people.map((p) => p.id);
          const [entries, holidays, rules] = await Promise.all([
             leaveBetween(ids, start, end),
-            loadHolidays(start, end),
-            loadRules(),
+            loadHolidays(ctx.viewer.orgId, start, end),
+            loadRules(ctx.viewer.orgId),
          ]);
          return {
             start,
@@ -502,7 +531,7 @@ export const leaveRouter = createTRPCRouter({
          const employeeId = input.employeeId ?? ownEmployeeId(ctx.viewer);
          await assertCanSeeWork(ctx.viewer, employeeId);
          if (input.to < input.from) return [];
-         const team = (await teamOf(employeeId)).filter((x) => x !== employeeId);
+         const team = (await teamOf(ctx.viewer.orgId, employeeId)).filter((x) => x !== employeeId);
          if (!team.length) return [];
          const entries = await leaveBetween(team, input.from, input.to);
          const names = new Map(

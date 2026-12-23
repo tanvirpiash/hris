@@ -7,6 +7,7 @@ import {
    attendance,
    attendanceCorrection,
    employee,
+   member,
    notification,
    user,
    userPreference,
@@ -25,6 +26,8 @@ export type NotificationKind =
    | 'loan_repaid';
 
 type Notice = {
+   /** The company the notice is about (the bell shows the active company's notices). */
+   orgId: number;
    kind: NotificationKind;
    title: string;
    body?: string | null;
@@ -43,25 +46,37 @@ export async function usersOfEmployees(employeeIds: number[]) {
    return new Map(rows.filter((r) => r.userId).map((r) => [r.employeeId, r.userId!]));
 }
 
+/** Sign-in accounts of HR in a company (optionally leaving one user out). */
+export async function hrOf(orgId: number, except?: string | null) {
+   const rows = await db
+      .select({ id: member.userId })
+      .from(member)
+      .where(
+         and(
+            eq(member.organizationId, orgId),
+            eq(member.role, 'hr'),
+            except ? ne(member.userId, except) : undefined,
+         ),
+      );
+   return rows.map((r) => r.id);
+}
+
 /**
  * Who should hear about a request from `employeeId`: their manager when the manager can sign in,
- * otherwise HR. Never the requester themself.
+ * otherwise HR of the employee's OWN company. Never the requester themself.
  */
 export async function approversOf(employeeId: number) {
    const [me] = await db
-      .select({ managerId: employee.managerId, userId: employee.userId })
+      .select({ managerId: employee.managerId, userId: employee.userId, orgId: employee.organizationId })
       .from(employee)
       .where(eq(employee.id, employeeId))
       .limit(1);
-   if (me?.managerId) {
+   if (!me) return [];
+   if (me.managerId) {
       const managerUser = (await usersOfEmployees([me.managerId])).get(me.managerId);
       if (managerUser && managerUser !== me.userId) return [managerUser];
    }
-   const hr = await db
-      .select({ id: user.id })
-      .from(user)
-      .where(and(eq(user.role, 'admin'), me?.userId ? ne(user.id, me.userId) : undefined));
-   return hr.map((h) => h.id);
+   return hrOf(me.orgId, me.userId);
 }
 
 /** Creates the in-app notices and, for people who opted in, sends the same notice by email. */
@@ -73,6 +88,7 @@ export async function notify(userIds: string[], notice: Notice) {
       .values(
          recipients.map((userId) => ({
             userId,
+            organizationId: notice.orgId,
             kind: notice.kind,
             title: notice.title,
             body: notice.body ?? null,
@@ -161,8 +177,8 @@ async function emailNotice(userIds: string[], notice: Notice) {
  * notifications (no scheduler needed); the dedupe key makes it one reminder per day.
  * Days with a correction already sent (pending or approved) are skipped.
  */
-export async function remindMissedCheckouts(employeeId: number, userId: string) {
-   const rules = await loadRules();
+export async function remindMissedCheckouts(orgId: number, employeeId: number, userId: string) {
+   const rules = await loadRules(orgId);
    const today = localDate(new Date(), rules.timezone);
    const open = await db
       .select({ date: attendance.date })
@@ -193,6 +209,7 @@ export async function remindMissedCheckouts(employeeId: number, userId: string) 
    for (const { date } of open) {
       if (skip.has(date)) continue;
       await notify([userId], {
+         orgId,
          kind: 'missed_checkout',
          title: `You didn’t check out on ${dateLabel(date)}`,
          body: 'Request a correction so your hours are counted.',

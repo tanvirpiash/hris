@@ -90,7 +90,8 @@ async function loadOwned(id: ListSectionId, recordId: number, viewer: Parameters
    const table = tableOf(id);
    const [row] = await db.select().from(table).where(eq(table.id, recordId)).limit(1);
    if (!row) throw new TRPCError({ code: 'NOT_FOUND', message: 'That record no longer exists.' });
-   assertCanAccess(viewer, row.employeeId as number);
+   // Same company + self-or-HR: update/remove below then act on this verified row only.
+   await assertCanAccess(viewer, row.employeeId as number);
    return row as Record<string, unknown> & { employeeId: number };
 }
 
@@ -99,7 +100,7 @@ export const recordsRouter = createTRPCRouter({
    list: viewerProcedure
       .input(z.object({ section: sectionId, employeeId: z.number().int().positive() }))
       .query(async ({ ctx, input }) => {
-         assertCanAccess(ctx.viewer, input.employeeId);
+         await assertCanAccess(ctx.viewer, input.employeeId);
          const table = tableOf(input.section);
          const [sortKey, dir] = LIST_SECTIONS[input.section].sort;
          const column = table[sortKey] ?? table.createdAt;
@@ -122,7 +123,7 @@ export const recordsRouter = createTRPCRouter({
          }),
       )
       .mutation(async ({ ctx, input }) => {
-         assertCanAccess(ctx.viewer, input.employeeId);
+         await assertCanAccess(ctx.viewer, input.employeeId);
          const data = parseFields(LIST_SECTIONS[input.section].fields, input.data);
          if (input.section === 'nominees')
             await assertNomineeShares(input.employeeId, data.proportion as number);

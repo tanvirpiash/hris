@@ -5,6 +5,7 @@ import ExcelJS from 'exceljs';
 import { headers } from 'next/headers';
 import { z } from 'zod';
 import { auth } from '@/lib/auth';
+import { inRequestScope } from '@/server/api/request-scope';
 import {
    DEPARTMENTS,
    EMPLOYEE_STATUSES,
@@ -13,7 +14,7 @@ import {
    values,
    WORK_LOCATIONS,
 } from '@/lib/options';
-import { viewerOf } from '@/server/api/access';
+import { orgFromCookieHeader, viewerOf } from '@/server/api/access';
 import { directoryWhere } from '@/server/api/routers/employee';
 import { db } from '@/server/db';
 import { employee } from '@/server/db/schema';
@@ -30,10 +31,13 @@ const query = z.object({
 });
 
 /** HR: the filtered directory as an Excel file (same filters as the page). */
-export async function GET(request: Request) {
+async function handleGET(request: Request) {
    const session = await auth.api.getSession({ headers: await headers() });
    if (!session) return new Response('Unauthorized', { status: 401 });
-   if (!(await viewerOf(session.user)).isHr) return new Response('Forbidden', { status: 403 });
+   // HR of the ACTIVE company only; everything below is limited to that company.
+   const viewer = await viewerOf(session.user, orgFromCookieHeader(request.headers.get('cookie')));
+   if (viewer.orgId === null || !viewer.isHr) return new Response('Forbidden', { status: 403 });
+   const orgId = viewer.orgId;
 
    const f = query.parse(Object.fromEntries(new URL(request.url).searchParams));
    const manager = alias(employee, 'manager');
@@ -56,7 +60,7 @@ export async function GET(request: Request) {
       .from(employee)
       .leftJoin(manager, eq(manager.id, employee.managerId))
       .where(
-         directoryWhere({
+         directoryWhere(orgId, {
             page: 1,
             pageSize: 24,
             sort: 'name',
@@ -112,4 +116,9 @@ export async function GET(request: Request) {
          'Cache-Control': 'no-store',
       },
    });
+}
+
+/** Runs inside the caller's company scope: Postgres row-level security applies to every query. */
+export async function GET(request: Request) {
+   return inRequestScope(request, () => handleGET(request));
 }

@@ -1,4 +1,4 @@
-import { demoResetEnabled, resetDatabase } from '@/server/db/reset';
+import { demoResetEnabled, resetDemoCompany } from '@/server/db/reset';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
@@ -15,7 +15,8 @@ export async function GET(request: Request) {
    }
    if (!demoResetEnabled()) return Response.json({ skipped: 'DEMO_MODE is off' });
 
-   const result = await resetDatabase();
-   console.log(`[cron] demo reset: ${result.tables} tables in ${result.ms} ms`);
+   // Only the demo company is reset; real companies are never touched.
+   const result = await resetDemoCompany();
+   console.log(`[cron] demo company reset in ${result.ms} ms`);
    return Response.json({ ok: true, ...result });
 }

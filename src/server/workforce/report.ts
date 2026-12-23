@@ -16,8 +16,17 @@ export type MonthlyReport = Awaited<ReturnType<typeof monthlyReport>>;
  * Attendance and leave for a month, per employee and per department. Days after today aren't
  * counted yet, so the current month is "month to date".
  */
-export async function monthlyReport({ month, department }: { month: string; department?: Department }) {
-   const rules = await loadRules();
+export async function monthlyReport({
+   orgId,
+   month,
+   department,
+}: {
+   /** The company to report on (everything below is limited to it). */
+   orgId: number;
+   month: string;
+   department?: Department;
+}) {
+   const rules = await loadRules(orgId);
    const today = localDate(new Date(), rules.timezone);
    const { start, end } = monthRange(month);
    const through = end < today ? end : today < start ? null : today;
@@ -34,6 +43,7 @@ export async function monthlyReport({ month, department }: { month: string; depa
       .from(employee)
       .where(
          and(
+            eq(employee.organizationId, orgId),
             ne(employee.status, 'resigned'),
             lte(employee.joiningDate, end),
             department ? eq(employee.department, department) : undefined,
@@ -46,8 +56,9 @@ export async function monthlyReport({ month, department }: { month: string; depa
       db
          .select({ id: leaveType.id, name: leaveType.name, color: leaveType.color, paid: leaveType.paid })
          .from(leaveType)
+         .where(eq(leaveType.organizationId, orgId))
          .orderBy(asc(leaveType.sortOrder)),
-      loadHolidays(start, end),
+      loadHolidays(orgId, start, end),
       approvedLeave(ids.length ? ids : [-1], start, end),
       ids.length
          ? db

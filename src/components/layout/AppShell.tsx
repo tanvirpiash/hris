@@ -1,8 +1,10 @@
 'use client';
 
-import { LogOut, Settings, UserRound } from 'lucide-react';
+import { Building2, Check, KeyRound, LogOut, Settings, ShieldCheck, UserRound } from 'lucide-react';
 import Link from 'next/link';
+import { useQueryClient } from '@tanstack/react-query';
 import { usePathname, useRouter } from 'next/navigation';
+import { useState, useTransition } from 'react';
 import { toast } from 'sonner';
 import { LogoMark } from '@/components/brand/logo-mark';
 import { PersonAvatar } from '@/components/people/person-avatar';
@@ -18,23 +20,38 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { authClient } from '@/lib/auth-client';
 import { cn } from '@/lib/utils';
+import { switchCompany } from '@/app/(withNav)/actions';
 import { isNavItemActive, NAV_ITEMS } from './nav-items';
+import { ChangePasswordDialog } from './change-password-dialog';
 import { NotificationBell } from './notification-bell';
 
 export type ShellUser = {
    name: string;
    email: string;
-   role: string;
+   /** HR in the active company. */
+   isHr: boolean;
+   /** Platform owner (manages companies). */
+   isSuperAdmin: boolean;
    photoUrl: string | null;
    designation: string | null;
 };
 
-function Brand() {
+export type ShellCompany = {
+   id: number;
+   name: string;
+   memberships: { id: number; name: string; role: 'hr' | 'employee' }[];
+};
+
+function Brand({ company }: { company: string }) {
    return (
-      <Link href='/' className='flex items-center gap-2.5'>
-         <LogoMark className='size-8' />
-         <span className='text-lg font-bold tracking-tight'>
-            HRIS<span className='text-brand-accent'>.</span>
+      <Link href='/' className='flex min-w-0 items-center gap-2.5'>
+         <LogoMark className='size-8 shrink-0' />
+         <span className='flex min-w-0 flex-col leading-none'>
+            <span className='text-lg font-bold tracking-tight'>
+               HRIS<span className='text-brand-accent'>.</span>
+            </span>
+            {/* Which company you're in, always visible. */}
+            <span className='max-w-36 truncate text-[11px] font-medium text-muted-foreground'>{company}</span>
          </span>
       </Link>
    );
@@ -80,8 +97,26 @@ function NavTabs({
    );
 }
 
-function UserMenu({ user }: { user: ShellUser }) {
+function UserMenu({ user, company }: { user: ShellUser; company: ShellCompany }) {
    const router = useRouter();
+   const [switching, startSwitch] = useTransition();
+   const queryClient = useQueryClient();
+   const [changingPassword, setChangingPassword] = useState(false);
+
+   function onSwitch(orgId: number, name: string) {
+      startSwitch(async () => {
+         const result = await switchCompany(orgId);
+         if (!result.ok) {
+            toast.error(result.error);
+            return;
+         }
+         toast.success(`Switched to ${name}`);
+         // Everything cached in the browser belongs to the previous company: drop it all.
+         queryClient.clear();
+         router.push('/');
+         router.refresh();
+      });
+   }
 
    async function handleSignOut() {
       const { error } = await authClient.signOut();
@@ -89,48 +124,91 @@ function UserMenu({ user }: { user: ShellUser }) {
          toast.error(error.message ?? 'Could not sign out');
          return;
       }
+      // Nothing cached for this person may be shown to whoever signs in next on this tab.
+      queryClient.clear();
       router.push('/sign-in');
       router.refresh();
    }
 
    return (
-      <DropdownMenu>
-         <DropdownMenuTrigger
-            render={<Button variant='ghost' className='h-10 gap-2.5 rounded-full pr-3 pl-1 lg:pr-1' />}
-            aria-label='Open user menu'
-         >
-            <PersonAvatar name={user.name} photoUrl={user.photoUrl} className='size-8' />
-            <span className='hidden flex-col items-start leading-tight sm:flex lg:hidden'>
-               <span className='text-sm font-semibold'>{user.name}</span>
-               <span className='text-xs text-muted-foreground'>
-                  {user.role === 'admin' ? 'HR admin' : user.designation}
+      <>
+         <DropdownMenu>
+            <DropdownMenuTrigger
+               render={<Button variant='ghost' className='h-10 gap-2.5 rounded-full pr-3 pl-1 lg:pr-1' />}
+               aria-label='Open user menu'
+            >
+               <PersonAvatar name={user.name} photoUrl={user.photoUrl} className='size-8' />
+               <span className='hidden flex-col items-start leading-tight sm:flex lg:hidden'>
+                  <span className='text-sm font-semibold'>{user.name}</span>
+                  <span className='text-xs text-muted-foreground'>
+                     {user.isHr ? 'HR admin' : user.designation}
+                  </span>
                </span>
-            </span>
-         </DropdownMenuTrigger>
-         <DropdownMenuContent align='end' className='min-w-56'>
-            <DropdownMenuLabel>
-               <p className='text-sm font-semibold'>{user.name}</p>
-               <p className='truncate text-xs font-normal text-muted-foreground'>{user.email}</p>
-            </DropdownMenuLabel>
-            <DropdownMenuSeparator />
-            <DropdownMenuItem onClick={() => router.push('/profile')}>
-               <UserRound className='h-4 w-4' />
-               My profile
-            </DropdownMenuItem>
-            {user.role === 'admin' && (
-               // Company settings live here rather than in the tabs, which are full on laptop screens.
-               <DropdownMenuItem onClick={() => router.push('/settings')}>
-                  <Settings className='h-4 w-4' />
-                  Company settings
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align='end' className='min-w-56'>
+               <DropdownMenuLabel>
+                  <p className='text-sm font-semibold'>{user.name}</p>
+                  <p className='truncate text-xs font-normal text-muted-foreground'>{user.email}</p>
+                  <p className='mt-1 truncate text-xs font-normal text-muted-foreground'>
+                     {company.name} · {user.isHr ? 'HR' : 'Employee'}
+                  </p>
+               </DropdownMenuLabel>
+               {company.memberships.length > 1 && (
+                  <>
+                     <DropdownMenuSeparator />
+                     <DropdownMenuLabel className='text-xs font-normal text-muted-foreground'>
+                        Switch company
+                     </DropdownMenuLabel>
+                     {company.memberships.map((m) => (
+                        <DropdownMenuItem
+                           key={m.id}
+                           disabled={switching || m.id === company.id}
+                           onClick={() => onSwitch(m.id, m.name)}
+                        >
+                           <Building2 className='h-4 w-4' />
+                           <span className='flex-1 truncate'>{m.name}</span>
+                           {m.id === company.id ? (
+                              <Check className='h-4 w-4' />
+                           ) : (
+                              <span className='text-xs text-muted-foreground'>
+                                 {m.role === 'hr' ? 'HR' : ''}
+                              </span>
+                           )}
+                        </DropdownMenuItem>
+                     ))}
+                  </>
+               )}
+               <DropdownMenuSeparator />
+               <DropdownMenuItem onClick={() => router.push('/profile')}>
+                  <UserRound className='h-4 w-4' />
+                  My profile
                </DropdownMenuItem>
-            )}
-            <DropdownMenuSeparator />
-            <DropdownMenuItem variant='destructive' onClick={() => void handleSignOut()}>
-               <LogOut className='h-4 w-4' />
-               Sign out
-            </DropdownMenuItem>
-         </DropdownMenuContent>
-      </DropdownMenu>
+               {user.isHr && (
+                  // Company settings live here rather than in the tabs, which are full on laptop screens.
+                  <DropdownMenuItem onClick={() => router.push('/settings')}>
+                     <Settings className='h-4 w-4' />
+                     Company settings
+                  </DropdownMenuItem>
+               )}
+               <DropdownMenuItem onClick={() => setChangingPassword(true)}>
+                  <KeyRound className='h-4 w-4' />
+                  Change password
+               </DropdownMenuItem>
+               {user.isSuperAdmin && (
+                  <DropdownMenuItem onClick={() => router.push('/platform')}>
+                     <ShieldCheck className='h-4 w-4' />
+                     Platform admin
+                  </DropdownMenuItem>
+               )}
+               <DropdownMenuSeparator />
+               <DropdownMenuItem variant='destructive' onClick={() => void handleSignOut()}>
+                  <LogOut className='h-4 w-4' />
+                  Sign out
+               </DropdownMenuItem>
+            </DropdownMenuContent>
+         </DropdownMenu>
+         <ChangePasswordDialog open={changingPassword} onOpenChange={setChangingPassword} />
+      </>
    );
 }
 
@@ -138,18 +216,26 @@ function UserMenu({ user }: { user: ShellUser }) {
  * People-first shell: no sidebar. A light top bar with the brand, pill tabs and the person signed
  * in; on small screens the tabs move to a second row.
  */
-export function AppShell({ user, children }: { user: ShellUser; children: React.ReactNode }) {
-   const isHr = user.role === 'admin';
+export function AppShell({
+   user,
+   company,
+   children,
+}: {
+   user: ShellUser;
+   company: ShellCompany;
+   children: React.ReactNode;
+}) {
+   const isHr = user.isHr;
    return (
       <div className='flex h-screen flex-col overflow-hidden'>
          <header className='sticky top-0 z-40 shrink-0 border-b border-nav-border bg-nav/90 text-nav-foreground backdrop-blur'>
             <div className='mx-auto flex h-16 max-w-7xl items-center gap-4 px-4 md:px-6'>
-               <Brand />
+               <Brand company={company.name} />
                <NavTabs isHr={isHr} compact className='hidden lg:flex' />
                <div className='ml-auto flex items-center gap-2'>
                   <ThemeToggle />
                   <NotificationBell />
-                  <UserMenu user={user} />
+                  <UserMenu user={user} company={company} />
                </div>
             </div>
             <NavTabs isHr={isHr} className='overflow-x-auto px-3 pb-2 lg:hidden' />

@@ -5,23 +5,24 @@ import { notification, userPreference } from '@/server/db/schema';
 import { emailConfigured, remindMissedCheckouts } from '@/server/notify';
 import { createTRPCRouter, viewerProcedure } from '../trpc';
 
-/** The bell: the viewer's latest notices, read state and email preference. */
+/** The bell: the viewer's latest notices IN THE ACTIVE COMPANY, read state and email preference. */
 export const notificationRouter = createTRPCRouter({
    /** Latest notices plus the unread count. Also creates any due missed-check-out reminders. */
    list: viewerProcedure.query(async ({ ctx }) => {
-      const { userId, employeeId } = ctx.viewer;
-      if (employeeId) await remindMissedCheckouts(employeeId, userId);
+      const { userId, employeeId, orgId } = ctx.viewer;
+      if (employeeId) await remindMissedCheckouts(orgId, employeeId, userId);
+      const mine = and(eq(notification.userId, userId), eq(notification.organizationId, orgId));
       const [items, [unread]] = await Promise.all([
          db
             .select()
             .from(notification)
-            .where(eq(notification.userId, userId))
+            .where(mine)
             .orderBy(desc(notification.createdAt), desc(notification.id))
             .limit(30),
          db
             .select({ n: count() })
             .from(notification)
-            .where(and(eq(notification.userId, userId), isNull(notification.readAt))),
+            .where(and(mine, isNull(notification.readAt))),
       ]);
       return { items, unread: unread?.n ?? 0 };
    }),
@@ -46,7 +47,13 @@ export const notificationRouter = createTRPCRouter({
       await db
          .update(notification)
          .set({ readAt: new Date() })
-         .where(and(eq(notification.userId, ctx.viewer.userId), isNull(notification.readAt)));
+         .where(
+            and(
+               eq(notification.userId, ctx.viewer.userId),
+               eq(notification.organizationId, ctx.viewer.orgId),
+               isNull(notification.readAt),
+            ),
+         );
       return { ok: true };
    }),
 

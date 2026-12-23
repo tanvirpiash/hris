@@ -14,7 +14,10 @@ import {
    Wallet,
    X,
 } from 'lucide-react';
+import { zodResolver } from '@hookform/resolvers/zod';
 import { useState } from 'react';
+import { useForm } from 'react-hook-form';
+import { z } from 'zod';
 import { toast } from 'sonner';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -35,8 +38,8 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from '@/components/ui/empty';
 import { MonthPicker } from '@/components/ui/date-picker';
+import { Form, FormControl, FormField, FormItem, FormLabel, FormMessage } from '@/components/ui/form';
 import { Input } from '@/components/ui/input';
-import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import {
    Sheet,
@@ -162,16 +165,63 @@ function PlanChanged({ loan }: { loan: LoanTerms }) {
    );
 }
 
+/** Plain-label look for form labels (FormLabel defaults to a small muted style). */
+const FIELD_LABEL = 'text-sm leading-none font-medium text-foreground data-[error=true]:text-destructive';
+
+/** A whole number typed into a text/number input ('' stays invalid unless optional). */
+const wholeNumber = (message: string) => z.string().trim().regex(/^\d+$/, message);
+
 /* ---------------------------------------------------------------------------------------------- */
 /* Employee                                                                                        */
 /* ---------------------------------------------------------------------------------------------- */
+
+type Limits = RouterOutputs['loan']['limits'];
+
+/** Mirrors `loan.request` on the server, with the employee's own limits. */
+const loanSchema = (l: Limits | undefined) =>
+   z
+      .object({
+         amount: wholeNumber('Whole taka only')
+            .refine((v) => Number(v) >= 1000, 'At least BDT 1,000')
+            .refine(
+               (v) => !l || Number(v) <= l.maxAmount,
+               l ? `You can borrow up to ${taka(l.maxAmount)}.` : '',
+            ),
+         installments: wholeNumber('Whole months only')
+            .refine((v) => Number(v) >= 1, 'At least 1 instalment')
+            .refine(
+               (v) => !l || Number(v) <= l.maxInstallments,
+               l ? `Repay in at most ${l.maxInstallments} instalments.` : '',
+            ),
+         reason: z.string().trim().min(5, 'Say what the loan is for').max(500),
+      })
+      .refine(
+         (v) => {
+            if (!l) return true;
+            const amount = Number(v.amount);
+            const n = Number(v.installments);
+            if (!n) return true;
+            return Math.ceil((amount + flatInterest(amount, l.interestPercent, n)) / n) <= l.maxInstallment;
+         },
+         {
+            path: ['installments'],
+            message: l
+               ? `Each instalment can be at most ${taka(l.maxInstallment)}; spread it over more months.`
+               : '',
+         },
+      );
+type LoanValues = z.infer<ReturnType<typeof loanSchema>>;
 
 function RequestSheet({ open, onOpenChange }: { open: boolean; onOpenChange: (o: boolean) => void }) {
    const trpc = useTRPC();
    const refresh = useRefresh();
    const limits = useQuery(trpc.loan.limits.queryOptions());
-   const [form, setForm] = useState({ amount: '', installments: '', reason: '' });
-   const set = (patch: Partial<typeof form>) => setForm((f) => ({ ...f, ...patch }));
+   const l = limits.data;
+   const form = useForm<LoanValues>({
+      resolver: zodResolver(loanSchema(l)),
+      mode: 'onChange',
+      defaultValues: { amount: '', installments: '', reason: '' },
+   });
    const request = useMutation(
       trpc.loan.request.mutationOptions({
          onSuccess: (r) => {
@@ -181,15 +231,14 @@ function RequestSheet({ open, onOpenChange }: { open: boolean; onOpenChange: (o:
                   : 'Loan request sent to HR',
             );
             void refresh();
-            setForm({ amount: '', installments: '', reason: '' });
+            form.reset();
             onOpenChange(false);
          },
          onError: (e) => toast.error(e.message),
       }),
    );
-   const l = limits.data;
-   const amountN = Number(form.amount);
-   const n = Number(form.installments);
+   const amountN = Number(form.watch('amount'));
+   const n = Number(form.watch('installments'));
    const valid = Number.isInteger(amountN) && amountN > 0 && Number.isInteger(n) && n > 0;
    const rate = l?.interestPercent ?? 0;
    const interest = valid ? flatInterest(amountN, rate, n) : 0;
@@ -208,93 +257,114 @@ function RequestSheet({ open, onOpenChange }: { open: boolean; onOpenChange: (o:
                   HR approves it; the instalments are then taken from your monthly pay.
                </SheetDescription>
             </SheetHeader>
-            <form
-               id='loan-form'
-               className='flex flex-1 flex-col gap-5 overflow-y-auto px-6 py-6'
-               onSubmit={(e) => {
-                  e.preventDefault();
-                  if (!valid) {
-                     toast.error('Enter the amount and the number of instalments.');
-                     return;
-                  }
-                  request.mutate({ amount: amountN, installments: n, reason: form.reason });
-               }}
-            >
-               {l && (
-                  <p className='rounded-xl bg-muted/60 px-4 py-3 text-sm text-muted-foreground'>
-                     You can borrow up to <strong className='text-foreground'>{taka(l.maxAmount)}</strong>,
-                     over at most {l.maxInstallments} months; each instalment is at most half your gross pay (
-                     {taka(l.maxInstallment)}).{' '}
-                     {l.interestPercent > 0
-                        ? `Loans carry ${l.interestPercent}% interest a year, charged flat on the amount borrowed.`
-                        : 'Loans are interest-free.'}
-                  </p>
-               )}
-               <div className='grid grid-cols-2 gap-4'>
-                  <div className='flex flex-col gap-1.5'>
-                     <Label htmlFor='loan-amount'>Amount (BDT)</Label>
-                     <Input
-                        id='loan-amount'
-                        type='number'
-                        min={1000}
-                        step={1000}
-                        max={l?.maxAmount}
-                        value={form.amount}
-                        aria-invalid={tooMuch}
-                        onChange={(e) => set({ amount: e.target.value })}
+            <Form {...form}>
+               <form
+                  id='loan-form'
+                  className='flex flex-1 flex-col gap-5 overflow-y-auto px-6 py-6'
+                  onSubmit={form.handleSubmit((v) =>
+                     request.mutate({
+                        amount: Number(v.amount),
+                        installments: Number(v.installments),
+                        reason: v.reason,
+                     }),
+                  )}
+               >
+                  {l && (
+                     <p className='rounded-xl bg-muted/60 px-4 py-3 text-sm text-muted-foreground'>
+                        You can borrow up to <strong className='text-foreground'>{taka(l.maxAmount)}</strong>,
+                        over at most {l.maxInstallments} months; each instalment is at most half your gross
+                        pay ({taka(l.maxInstallment)}).{' '}
+                        {l.interestPercent > 0
+                           ? `Loans carry ${l.interestPercent}% interest a year, charged flat on the amount borrowed.`
+                           : 'Loans are interest-free.'}
+                     </p>
+                  )}
+                  <div className='grid grid-cols-2 gap-4'>
+                     <FormField
+                        control={form.control}
+                        name='amount'
+                        render={({ field }) => (
+                           <FormItem className='gap-1.5'>
+                              <FormLabel htmlFor='loan-amount' className={FIELD_LABEL}>
+                                 Amount (BDT)
+                              </FormLabel>
+                              <FormControl>
+                                 <Input
+                                    {...field}
+                                    id='loan-amount'
+                                    type='number'
+                                    min={1000}
+                                    step={1000}
+                                    max={l?.maxAmount}
+                                 />
+                              </FormControl>
+                              <FormMessage className='text-xs' />
+                           </FormItem>
+                        )}
+                     />
+                     <FormField
+                        control={form.control}
+                        name='installments'
+                        render={({ field }) => (
+                           <FormItem className='gap-1.5'>
+                              <FormLabel htmlFor='loan-installments' className={FIELD_LABEL}>
+                                 Monthly instalments
+                              </FormLabel>
+                              <FormControl>
+                                 <Input
+                                    {...field}
+                                    id='loan-installments'
+                                    type='number'
+                                    min={1}
+                                    max={l?.maxInstallments}
+                                 />
+                              </FormControl>
+                              <FormMessage className='text-xs' />
+                           </FormItem>
+                        )}
                      />
                   </div>
-                  <div className='flex flex-col gap-1.5'>
-                     <Label htmlFor='loan-installments'>Monthly instalments</Label>
-                     <Input
-                        id='loan-installments'
-                        type='number'
-                        min={1}
-                        max={l?.maxInstallments}
-                        value={form.installments}
-                        aria-invalid={tooLong || tooSteep}
-                        onChange={(e) => set({ installments: e.target.value })}
-                     />
-                  </div>
-               </div>
-               {valid && (
-                  <div
-                     className={cn(
-                        'rounded-xl px-4 py-3 text-sm',
-                        tooMuch || tooLong || tooSteep
-                           ? 'bg-destructive/10 text-destructive'
-                           : 'bg-accent text-accent-foreground',
-                     )}
-                  >
-                     <p className='font-semibold'>
-                        {taka(perMonth)} a month for {n} month{n === 1 ? '' : 's'}
-                     </p>
-                     <p>
-                        {rate > 0
-                           ? `Interest at ${rate}% a year: ${taka(interest)} · Total to repay ${taka(total)}`
-                           : 'Interest-free'}
-                     </p>
-                     {tooMuch && l && <p>That’s more than the {taka(l.maxAmount)} you can borrow.</p>}
-                     {tooLong && l && <p>Repay in at most {l.maxInstallments} instalments.</p>}
-                     {tooSteep && l && (
-                        <p>
-                           Each instalment can be at most {taka(l.maxInstallment)}; spread it over more
-                           months.
+                  {valid && (
+                     <div
+                        className={cn(
+                           'rounded-xl px-4 py-3 text-sm',
+                           tooMuch || tooLong || tooSteep
+                              ? 'bg-destructive/10 text-destructive'
+                              : 'bg-accent text-accent-foreground',
+                        )}
+                     >
+                        <p className='font-semibold'>
+                           {taka(perMonth)} a month for {n} month{n === 1 ? '' : 's'}
                         </p>
+                        <p>
+                           {rate > 0
+                              ? `Interest at ${rate}% a year: ${taka(interest)} · Total to repay ${taka(total)}`
+                              : 'Interest-free'}
+                        </p>
+                     </div>
+                  )}
+                  <FormField
+                     control={form.control}
+                     name='reason'
+                     render={({ field }) => (
+                        <FormItem className='gap-1.5'>
+                           <FormLabel htmlFor='loan-reason' className={FIELD_LABEL}>
+                              What is it for?
+                           </FormLabel>
+                           <FormControl>
+                              <Textarea
+                                 {...field}
+                                 id='loan-reason'
+                                 rows={3}
+                                 placeholder='e.g. Medical treatment for my father'
+                              />
+                           </FormControl>
+                           <FormMessage className='text-xs' />
+                        </FormItem>
                      )}
-                  </div>
-               )}
-               <div className='flex flex-col gap-1.5'>
-                  <Label htmlFor='loan-reason'>What is it for?</Label>
-                  <Textarea
-                     id='loan-reason'
-                     rows={3}
-                     value={form.reason}
-                     onChange={(e) => set({ reason: e.target.value })}
-                     placeholder='e.g. Medical treatment for my father'
                   />
-               </div>
-            </form>
+               </form>
+            </Form>
             <SheetFooter className='flex-row justify-end gap-2 border-t px-6 py-4'>
                <Button variant='outline' onClick={() => onOpenChange(false)}>
                   Cancel
@@ -313,11 +383,27 @@ function RequestSheet({ open, onOpenChange }: { open: boolean; onOpenChange: (o:
    );
 }
 
+/** Mirrors `loan.requestAdvance`: 1 % up to the company's limit, and a reason. */
+const advanceSchema = (max: number) =>
+   z.object({
+      percent: wholeNumber('Whole percent only')
+         .refine((v) => Number(v) >= 1, 'At least 1%')
+         .refine((v) => Number(v) <= max, `You can ask for up to ${max}% of your salary.`),
+      reason: z.string().trim().min(5, 'Say what the advance is for').max(500),
+   });
+type AdvanceValues = z.infer<ReturnType<typeof advanceSchema>>;
+
 function AdvanceSheet({ open, onOpenChange }: { open: boolean; onOpenChange: (o: boolean) => void }) {
    const trpc = useTRPC();
    const refresh = useRefresh();
    const limits = useQuery(trpc.loan.limits.queryOptions());
-   const [form, setForm] = useState({ percent: '', reason: '' });
+   const l = limits.data;
+   const max = l?.advanceMaxPercent ?? 0;
+   const form = useForm<AdvanceValues>({
+      resolver: zodResolver(advanceSchema(max)),
+      mode: 'onChange',
+      defaultValues: { percent: '', reason: '' },
+   });
    const request = useMutation(
       trpc.loan.requestAdvance.mutationOptions({
          onSuccess: (r) => {
@@ -325,15 +411,13 @@ function AdvanceSheet({ open, onOpenChange }: { open: boolean; onOpenChange: (o:
                `Advance of ${taka(r.amount)} requested, to be deducted from your ${monthName(r.month)} pay`,
             );
             void refresh();
-            setForm({ percent: '', reason: '' });
+            form.reset();
             onOpenChange(false);
          },
          onError: (e) => toast.error(e.message),
       }),
    );
-   const l = limits.data;
-   const max = l?.advanceMaxPercent ?? 0;
-   const pct = Number(form.percent);
+   const pct = Number(form.watch('percent'));
    const valid = Number.isInteger(pct) && pct >= 1;
    const tooMuch = valid && pct > max;
    const amount = valid && l?.gross ? Math.floor((l.gross * pct) / 100) : 0;
@@ -349,84 +433,107 @@ function AdvanceSheet({ open, onOpenChange }: { open: boolean; onOpenChange: (o:
                   pay.
                </SheetDescription>
             </SheetHeader>
-            <form
-               id='advance-form'
-               className='flex flex-1 flex-col gap-5 overflow-y-auto px-6 py-6'
-               onSubmit={(e) => {
-                  e.preventDefault();
-                  if (!valid) {
-                     toast.error('Enter the percentage of your salary.');
-                     return;
-                  }
-                  request.mutate({ percent: pct, reason: form.reason });
-               }}
-            >
-               {l && (
-                  <p className='rounded-xl bg-muted/60 px-4 py-3 text-sm text-muted-foreground'>
-                     You can ask for up to <strong className='text-foreground'>{max}%</strong> of your monthly
-                     gross{l.gross ? ` (${taka(Math.floor((l.gross * max) / 100))})` : ''}.
-                  </p>
-               )}
-               <div className='flex flex-col gap-1.5'>
-                  <Label htmlFor='advance-percent'>Percentage of salary</Label>
-                  <Input
-                     id='advance-percent'
-                     type='number'
-                     min={1}
-                     max={max || undefined}
-                     value={form.percent}
-                     aria-invalid={tooMuch}
-                     onChange={(e) => setForm((f) => ({ ...f, percent: e.target.value }))}
+            <Form {...form}>
+               <form
+                  id='advance-form'
+                  className='flex flex-1 flex-col gap-5 overflow-y-auto px-6 py-6'
+                  onSubmit={form.handleSubmit((v) =>
+                     request.mutate({ percent: Number(v.percent), reason: v.reason }),
+                  )}
+               >
+                  {l && (
+                     <p className='rounded-xl bg-muted/60 px-4 py-3 text-sm text-muted-foreground'>
+                        You can ask for up to <strong className='text-foreground'>{max}%</strong> of your
+                        monthly gross{l.gross ? ` (${taka(Math.floor((l.gross * max) / 100))})` : ''}.
+                     </p>
+                  )}
+                  <FormField
+                     control={form.control}
+                     name='percent'
+                     render={({ field }) => (
+                        <FormItem className='gap-1.5'>
+                           <FormLabel htmlFor='advance-percent' className={FIELD_LABEL}>
+                              Percentage of salary
+                           </FormLabel>
+                           <FormControl>
+                              <Input
+                                 {...field}
+                                 id='advance-percent'
+                                 type='number'
+                                 min={1}
+                                 max={max || undefined}
+                              />
+                           </FormControl>
+                           {chips.length > 0 && (
+                              <div className='flex flex-wrap gap-2 pt-1'>
+                                 {chips.map((c) => (
+                                    <button
+                                       key={c}
+                                       type='button'
+                                       aria-pressed={pct === c}
+                                       onClick={() =>
+                                          form.setValue('percent', String(c), {
+                                             shouldValidate: true,
+                                             shouldDirty: true,
+                                          })
+                                       }
+                                       className={cn(
+                                          'h-8 rounded-full border px-3 text-sm font-medium transition-colors',
+                                          pct === c
+                                             ? 'border-primary bg-primary text-primary-foreground'
+                                             : 'bg-card text-muted-foreground hover:bg-muted',
+                                       )}
+                                    >
+                                       {c}%
+                                    </button>
+                                 ))}
+                              </div>
+                           )}
+                           <FormMessage className='text-xs' />
+                        </FormItem>
+                     )}
                   />
-                  {chips.length > 0 && (
-                     <div className='flex flex-wrap gap-2 pt-1'>
-                        {chips.map((c) => (
-                           <button
-                              key={c}
-                              type='button'
-                              aria-pressed={pct === c}
-                              onClick={() => setForm((f) => ({ ...f, percent: String(c) }))}
-                              className={cn(
-                                 'h-8 rounded-full border px-3 text-sm font-medium transition-colors',
-                                 pct === c
-                                    ? 'border-primary bg-primary text-primary-foreground'
-                                    : 'bg-card text-muted-foreground hover:bg-muted',
-                              )}
-                           >
-                              {c}%
-                           </button>
-                        ))}
+                  {valid && l?.gross && (
+                     <div
+                        className={cn(
+                           'rounded-xl px-4 py-3 text-sm',
+                           tooMuch
+                              ? 'bg-destructive/10 text-destructive'
+                              : 'bg-accent text-accent-foreground',
+                        )}
+                     >
+                        <p className='font-semibold'>
+                           {taka(amount)} ({pct}% of {taka(l.gross)})
+                        </p>
+                        <p>
+                           {tooMuch
+                              ? `That’s more than the ${max}% you can ask for.`
+                              : `Deducted in full from your ${monthName(l.advanceMonth)} pay.`}
+                        </p>
                      </div>
                   )}
-               </div>
-               {valid && l?.gross && (
-                  <div
-                     className={cn(
-                        'rounded-xl px-4 py-3 text-sm',
-                        tooMuch ? 'bg-destructive/10 text-destructive' : 'bg-accent text-accent-foreground',
+                  <FormField
+                     control={form.control}
+                     name='reason'
+                     render={({ field }) => (
+                        <FormItem className='gap-1.5'>
+                           <FormLabel htmlFor='advance-reason' className={FIELD_LABEL}>
+                              What do you need it for?
+                           </FormLabel>
+                           <FormControl>
+                              <Textarea
+                                 {...field}
+                                 id='advance-reason'
+                                 rows={3}
+                                 placeholder='e.g. Urgent house repair'
+                              />
+                           </FormControl>
+                           <FormMessage className='text-xs' />
+                        </FormItem>
                      )}
-                  >
-                     <p className='font-semibold'>
-                        {taka(amount)} ({pct}% of {taka(l.gross)})
-                     </p>
-                     <p>
-                        {tooMuch
-                           ? `That’s more than the ${max}% you can ask for.`
-                           : `Deducted in full from your ${monthName(l.advanceMonth)} pay.`}
-                     </p>
-                  </div>
-               )}
-               <div className='flex flex-col gap-1.5'>
-                  <Label htmlFor='advance-reason'>What do you need it for?</Label>
-                  <Textarea
-                     id='advance-reason'
-                     rows={3}
-                     value={form.reason}
-                     onChange={(e) => setForm((f) => ({ ...f, reason: e.target.value }))}
-                     placeholder='e.g. Urgent house repair'
                   />
-               </div>
-            </form>
+               </form>
+            </Form>
             <SheetFooter className='flex-row justify-end gap-2 border-t px-6 py-4'>
                <Button variant='outline' onClick={() => onOpenChange(false)}>
                   Cancel
@@ -608,6 +715,19 @@ export function MyLoans() {
 /* HR                                                                                              */
 /* ---------------------------------------------------------------------------------------------- */
 
+/** Mirrors `loan.decide`: an approval needs a start month no earlier than `earliestStart`. */
+const decideSchema = (approving: boolean, earliestStart: string) =>
+   z.object({
+      startMonth: approving
+         ? z
+              .string()
+              .min(1, 'Pick the month')
+              .refine((v) => v >= earliestStart, `${monthName(earliestStart)} at the earliest.`)
+         : z.string(),
+      note: z.string().trim().max(500),
+   });
+type DecideValues = z.infer<ReturnType<typeof decideSchema>>;
+
 function DecideDialog({
    loan,
    decision,
@@ -621,10 +741,13 @@ function DecideDialog({
 }) {
    const trpc = useTRPC();
    const refresh = useRefresh();
-   const [startMonth, setStartMonth] = useState(earliestStart);
    const advance = loan.kind === 'advance';
    const noun = advance ? 'salary advance' : 'loan';
-   const [note, setNote] = useState('');
+   const form = useForm<DecideValues>({
+      resolver: zodResolver(decideSchema(decision === 'approved', earliestStart)),
+      mode: 'onChange',
+      defaultValues: { startMonth: earliestStart, note: '' },
+   });
    const decide = useMutation(
       trpc.loan.decide.mutationOptions({
          onSuccess: () => {
@@ -649,47 +772,72 @@ function DecideDialog({
                   “{loan.reason}”
                </DialogDescription>
             </DialogHeader>
-            {decision === 'approved' && (
-               <div className='flex flex-col gap-1.5'>
-                  <Label htmlFor='loan-start'>
-                     {advance ? 'Recover from the payroll of' : 'First instalment from the payroll of'}
-                  </Label>
-                  <MonthPicker
-                     id='loan-start'
-                     min={earliestStart}
-                     value={startMonth}
-                     onChange={setStartMonth}
-                     invalid={!!startMonth && startMonth < earliestStart}
+            <Form {...form}>
+               <form
+                  id='decide-form'
+                  className='flex flex-col gap-4'
+                  onSubmit={form.handleSubmit((v) =>
+                     decide.mutate({
+                        id: loan.id,
+                        decision,
+                        startMonth: decision === 'approved' ? v.startMonth : undefined,
+                        note: v.note || undefined,
+                     }),
+                  )}
+               >
+                  {decision === 'approved' && (
+                     <FormField
+                        control={form.control}
+                        name='startMonth'
+                        render={({ field, fieldState }) => (
+                           <FormItem className='gap-1.5'>
+                              <FormLabel htmlFor='loan-start' className={FIELD_LABEL}>
+                                 {advance
+                                    ? 'Recover from the payroll of'
+                                    : 'First instalment from the payroll of'}
+                              </FormLabel>
+                              <MonthPicker
+                                 id='loan-start'
+                                 min={earliestStart}
+                                 value={field.value}
+                                 onChange={field.onChange}
+                                 onBlur={field.onBlur}
+                                 invalid={!!fieldState.error}
+                              />
+                              <p className='text-xs text-muted-foreground'>
+                                 Earliest: {monthName(earliestStart)} (earlier payrolls are finalized).
+                              </p>
+                              <FormMessage className='text-xs' />
+                           </FormItem>
+                        )}
+                     />
+                  )}
+                  <FormField
+                     control={form.control}
+                     name='note'
+                     render={({ field }) => (
+                        <FormItem className='gap-1.5'>
+                           <FormLabel htmlFor='loan-note' className={FIELD_LABEL}>
+                              Note {decision === 'rejected' ? '(recommended)' : '(optional)'}
+                           </FormLabel>
+                           <FormControl>
+                              <Textarea {...field} id='loan-note' rows={3} />
+                           </FormControl>
+                           <FormMessage className='text-xs' />
+                        </FormItem>
+                     )}
                   />
-                  <p className='text-xs text-muted-foreground'>
-                     Earliest: {monthName(earliestStart)} (earlier payrolls are finalized).
-                  </p>
-               </div>
-            )}
-            <div className='flex flex-col gap-1.5'>
-               <Label htmlFor='loan-note'>
-                  Note {decision === 'rejected' ? '(recommended)' : '(optional)'}
-               </Label>
-               <Textarea id='loan-note' rows={3} value={note} onChange={(e) => setNote(e.target.value)} />
-            </div>
+               </form>
+            </Form>
             <DialogFooter>
                <Button variant='outline' onClick={onClose}>
                   Back
                </Button>
                <Button
+                  type='submit'
+                  form='decide-form'
                   variant={decision === 'rejected' ? 'destructive' : 'default'}
-                  disabled={
-                     decide.isPending ||
-                     (decision === 'approved' && (!startMonth || startMonth < earliestStart))
-                  }
-                  onClick={() =>
-                     decide.mutate({
-                        id: loan.id,
-                        decision,
-                        startMonth: decision === 'approved' ? startMonth : undefined,
-                        note: note || undefined,
-                     })
-                  }
+                  disabled={decide.isPending || !form.formState.isValid}
                >
                   {decide.isPending && <Loader2 className='animate-spin' />}
                   {decision === 'approved' ? 'Approve' : 'Reject'}
@@ -700,10 +848,24 @@ function DecideDialog({
    );
 }
 
+/** Mirrors `loan.recordRepayment`: whole taka, at most what's left, and how it was paid. */
+const repaySchema = (outstanding: number) =>
+   z.object({
+      amount: wholeNumber('Whole taka only')
+         .refine((v) => Number(v) >= 1, 'Enter the amount')
+         .refine((v) => Number(v) <= outstanding, `More than the ${taka(outstanding)} left.`),
+      note: z.string().trim().min(3, 'Say how it was paid').max(200),
+   });
+type RepayValues = z.infer<ReturnType<typeof repaySchema>>;
+
 function RepayDialog({ loan, onClose }: { loan: AdminLoan; onClose: () => void }) {
    const trpc = useTRPC();
    const refresh = useRefresh();
-   const [form, setForm] = useState({ amount: '', note: '' });
+   const form = useForm<RepayValues>({
+      resolver: zodResolver(repaySchema(loan.outstanding)),
+      mode: 'onChange',
+      defaultValues: { amount: '', note: '' },
+   });
    const record = useMutation(
       trpc.loan.recordRepayment.mutationOptions({
          onSuccess: (r) => {
@@ -714,8 +876,6 @@ function RepayDialog({ loan, onClose }: { loan: AdminLoan; onClose: () => void }
          onError: (e) => toast.error(e.message),
       }),
    );
-   const amountN = Number(form.amount);
-   const over = amountN > loan.outstanding;
    return (
       <Dialog open onOpenChange={(o) => !o && onClose()}>
          <DialogContent>
@@ -725,53 +885,72 @@ function RepayDialog({ loan, onClose }: { loan: AdminLoan; onClose: () => void }
                   Money {loan.name} paid back outside payroll. {taka(loan.outstanding)} is left on this loan.
                </DialogDescription>
             </DialogHeader>
-            <div className='flex flex-col gap-1.5'>
-               <Label htmlFor='repay-amount'>Amount (BDT)</Label>
-               <div className='flex gap-2'>
-                  <Input
-                     id='repay-amount'
-                     type='number'
-                     min={1}
-                     max={loan.outstanding}
-                     value={form.amount}
-                     aria-invalid={over}
-                     onChange={(e) => setForm((f) => ({ ...f, amount: e.target.value }))}
+            <Form {...form}>
+               <form
+                  id='repay-form'
+                  className='flex flex-col gap-4'
+                  onSubmit={form.handleSubmit((v) =>
+                     record.mutate({ loanId: loan.id, amount: Number(v.amount), note: v.note }),
+                  )}
+               >
+                  <FormField
+                     control={form.control}
+                     name='amount'
+                     render={({ field }) => (
+                        <FormItem className='gap-1.5'>
+                           <FormLabel htmlFor='repay-amount' className={FIELD_LABEL}>
+                              Amount (BDT)
+                           </FormLabel>
+                           <div className='flex gap-2'>
+                              <FormControl>
+                                 <Input
+                                    {...field}
+                                    id='repay-amount'
+                                    type='number'
+                                    min={1}
+                                    max={loan.outstanding}
+                                 />
+                              </FormControl>
+                              <Button
+                                 type='button'
+                                 variant='outline'
+                                 className='shrink-0'
+                                 onClick={() =>
+                                    form.setValue('amount', String(loan.outstanding), {
+                                       shouldValidate: true,
+                                       shouldDirty: true,
+                                    })
+                                 }
+                              >
+                                 Full balance
+                              </Button>
+                           </div>
+                           <FormMessage className='text-xs' />
+                        </FormItem>
+                     )}
                   />
-                  <Button
-                     variant='outline'
-                     className='shrink-0'
-                     onClick={() => setForm((f) => ({ ...f, amount: String(loan.outstanding) }))}
-                  >
-                     Full balance
-                  </Button>
-               </div>
-               {over && (
-                  <p className='text-sm text-destructive'>More than the {taka(loan.outstanding)} left.</p>
-               )}
-            </div>
-            <div className='flex flex-col gap-1.5'>
-               <Label htmlFor='repay-note'>How was it paid?</Label>
-               <Input
-                  id='repay-note'
-                  value={form.note}
-                  placeholder='e.g. Cash, early settlement'
-                  onChange={(e) => setForm((f) => ({ ...f, note: e.target.value }))}
-               />
-            </div>
+                  <FormField
+                     control={form.control}
+                     name='note'
+                     render={({ field }) => (
+                        <FormItem className='gap-1.5'>
+                           <FormLabel htmlFor='repay-note' className={FIELD_LABEL}>
+                              How was it paid?
+                           </FormLabel>
+                           <FormControl>
+                              <Input {...field} id='repay-note' placeholder='e.g. Cash, early settlement' />
+                           </FormControl>
+                           <FormMessage className='text-xs' />
+                        </FormItem>
+                     )}
+                  />
+               </form>
+            </Form>
             <DialogFooter>
                <Button variant='outline' onClick={onClose}>
                   Back
                </Button>
-               <Button
-                  disabled={
-                     record.isPending ||
-                     !Number.isInteger(amountN) ||
-                     amountN <= 0 ||
-                     over ||
-                     form.note.trim().length < 3
-                  }
-                  onClick={() => record.mutate({ loanId: loan.id, amount: amountN, note: form.note.trim() })}
-               >
+               <Button type='submit' form='repay-form' disabled={record.isPending || !form.formState.isValid}>
                   {record.isPending && <Loader2 className='animate-spin' />}
                   Record repayment
                </Button>
@@ -780,6 +959,20 @@ function RepayDialog({ loan, onClose }: { loan: AdminLoan; onClose: () => void }
       </Dialog>
    );
 }
+
+/** Mirrors `loan.reschedule`: 1–60 months, an optional later start, and a reason. */
+const planSchema = (earliestStart: string) =>
+   z.object({
+      months: wholeNumber('Whole months only').refine(
+         (v) => Number(v) >= 1 && Number(v) <= 60,
+         'Between 1 and 60 months',
+      ),
+      next: z
+         .string()
+         .refine((v) => !v || v >= earliestStart, `${monthName(earliestStart)} at the earliest.`),
+      note: z.string().trim().min(3, 'Say why the plan changed').max(300),
+   });
+type PlanValues = z.infer<ReturnType<typeof planSchema>>;
 
 /** HR changes how an active loan or advance is repaid. Interest stays as agreed. */
 function PlanDialog({
@@ -794,7 +987,11 @@ function PlanDialog({
    const trpc = useTRPC();
    const refresh = useRefresh();
    const left = Math.max(1, loan.installments - loan.installmentsPaid);
-   const [form, setForm] = useState({ months: String(left), next: '', note: '' });
+   const form = useForm<PlanValues>({
+      resolver: zodResolver(planSchema(earliestStart)),
+      mode: 'onChange',
+      defaultValues: { months: String(left), next: '', note: '' },
+   });
    const reschedule = useMutation(
       trpc.loan.reschedule.mutationOptions({
          onSuccess: (r) => {
@@ -807,10 +1004,11 @@ function PlanDialog({
          onError: (e) => toast.error(e.message),
       }),
    );
-   const months = Number(form.months);
+   const months = Number(form.watch('months'));
+   const next = form.watch('next');
    const monthsOk = Number.isInteger(months) && months >= 1 && months <= 60;
    const perMonth = monthsOk ? Math.ceil(loan.outstanding / months) : 0;
-   const nextOk = !form.next || form.next >= earliestStart;
+   const nextOk = !next || next >= earliestStart;
    const noun = loan.kind === 'advance' ? 'advance' : 'loan';
    return (
       <Dialog open onOpenChange={(o) => !o && onClose()}>
@@ -825,65 +1023,97 @@ function PlanDialog({
                   agreed.
                </DialogDescription>
             </DialogHeader>
-            <div className='grid grid-cols-2 gap-4'>
-               <div className='flex flex-col gap-1.5'>
-                  <Label htmlFor='plan-months'>Remaining months</Label>
-                  <Input
-                     id='plan-months'
-                     type='number'
-                     min={1}
-                     max={60}
-                     value={form.months}
-                     aria-invalid={!monthsOk}
-                     onChange={(e) => setForm((f) => ({ ...f, months: e.target.value }))}
+            <Form {...form}>
+               <form
+                  id='plan-form'
+                  className='flex flex-col gap-4'
+                  onSubmit={form.handleSubmit((v) =>
+                     reschedule.mutate({
+                        loanId: loan.id,
+                        remainingInstallments: Number(v.months),
+                        nextMonth: v.next || undefined,
+                        note: v.note,
+                     }),
+                  )}
+               >
+                  <div className='grid grid-cols-2 gap-4'>
+                     <FormField
+                        control={form.control}
+                        name='months'
+                        render={({ field }) => (
+                           <FormItem className='gap-1.5'>
+                              <FormLabel htmlFor='plan-months' className={FIELD_LABEL}>
+                                 Remaining months
+                              </FormLabel>
+                              <FormControl>
+                                 <Input {...field} id='plan-months' type='number' min={1} max={60} />
+                              </FormControl>
+                              <FormMessage className='text-xs' />
+                           </FormItem>
+                        )}
+                     />
+                     <FormField
+                        control={form.control}
+                        name='next'
+                        render={({ field, fieldState }) => (
+                           <FormItem className='gap-1.5'>
+                              <FormLabel htmlFor='plan-next' className={FIELD_LABEL}>
+                                 Next deduction from
+                              </FormLabel>
+                              <MonthPicker
+                                 id='plan-next'
+                                 min={earliestStart}
+                                 value={field.value}
+                                 invalid={!!fieldState.error}
+                                 clearable
+                                 placeholder='Keep current schedule'
+                                 onChange={field.onChange}
+                                 onBlur={field.onBlur}
+                              />
+                              <FormMessage className='text-xs' />
+                           </FormItem>
+                        )}
+                     />
+                  </div>
+                  <p className='-mt-2 text-xs text-muted-foreground'>
+                     Leave “Next deduction from” empty to keep the current schedule, or pick a later month for
+                     a payment holiday (earliest {monthName(earliestStart)}).
+                  </p>
+                  {monthsOk && (
+                     <p className='rounded-xl bg-accent px-4 py-3 text-sm font-semibold text-accent-foreground'>
+                        {taka(perMonth)} a month for {months} month{months === 1 ? '' : 's'}
+                        {next && nextOk ? `, from ${monthName(next)}` : ''}
+                     </p>
+                  )}
+                  <FormField
+                     control={form.control}
+                     name='note'
+                     render={({ field }) => (
+                        <FormItem className='gap-1.5'>
+                           <FormLabel htmlFor='plan-note' className={FIELD_LABEL}>
+                              Why is the plan changing?
+                           </FormLabel>
+                           <FormControl>
+                              <Input
+                                 {...field}
+                                 id='plan-note'
+                                 placeholder='e.g. Smaller instalments after a family emergency'
+                              />
+                           </FormControl>
+                           <FormMessage className='text-xs' />
+                        </FormItem>
+                     )}
                   />
-               </div>
-               <div className='flex flex-col gap-1.5'>
-                  <Label htmlFor='plan-next'>Next deduction from</Label>
-                  <MonthPicker
-                     id='plan-next'
-                     min={earliestStart}
-                     value={form.next}
-                     invalid={!nextOk}
-                     clearable
-                     placeholder='Keep current schedule'
-                     onChange={(v) => setForm((f) => ({ ...f, next: v }))}
-                  />
-               </div>
-            </div>
-            <p className='-mt-2 text-xs text-muted-foreground'>
-               Leave “Next deduction from” empty to keep the current schedule, or pick a later month for a
-               payment holiday (earliest {monthName(earliestStart)}).
-            </p>
-            {monthsOk && (
-               <p className='rounded-xl bg-accent px-4 py-3 text-sm font-semibold text-accent-foreground'>
-                  {taka(perMonth)} a month for {months} month{months === 1 ? '' : 's'}
-                  {form.next && nextOk ? `, from ${monthName(form.next)}` : ''}
-               </p>
-            )}
-            <div className='flex flex-col gap-1.5'>
-               <Label htmlFor='plan-note'>Why is the plan changing?</Label>
-               <Input
-                  id='plan-note'
-                  value={form.note}
-                  placeholder='e.g. Smaller instalments after a family emergency'
-                  onChange={(e) => setForm((f) => ({ ...f, note: e.target.value }))}
-               />
-            </div>
+               </form>
+            </Form>
             <DialogFooter>
                <Button variant='outline' onClick={onClose}>
                   Back
                </Button>
                <Button
-                  disabled={reschedule.isPending || !monthsOk || !nextOk || form.note.trim().length < 3}
-                  onClick={() =>
-                     reschedule.mutate({
-                        loanId: loan.id,
-                        remainingInstallments: months,
-                        nextMonth: form.next || undefined,
-                        note: form.note.trim(),
-                     })
-                  }
+                  type='submit'
+                  form='plan-form'
+                  disabled={reschedule.isPending || !form.formState.isValid}
                >
                   {reschedule.isPending && <Loader2 className='animate-spin' />}
                   Change plan

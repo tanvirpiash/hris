@@ -22,12 +22,34 @@ bun run dev
 With no `DATABASE_URL`, an embedded **PGlite** database is created in `./.pglite`, migrated and seeded on
 first start with a demo company of ~60 synthetic employees. Uploaded files go to `./.data/storage`.
 
-| Account                    | Who                             | Can do                                                   |
-| -------------------------- | ------------------------------- | -------------------------------------------------------- |
-| `admin` / `admin12345`     | Nusrat Jahan, HR Manager        | Everything, for every employee                           |
-| `employee` / `password123` | Tanvir Ahmed, Software Engineer | Their own profile, attendance, leave, payslips and loans |
+| Account                         | Who                                  | Can do                                                                 |
+| ------------------------------- | ------------------------------------ | ---------------------------------------------------------------------- |
+| `superadmin` / `superadmin123`¹ | Platform admin                       | Creates companies and their first HR admin (`/platform`); no HR access |
+| `admin` / `admin12345`          | Nusrat Jahan, HR of the demo company | Everything, for every employee of the demo company                     |
+| `employee` / `password123`      | Tanvir Ahmed, Software Engineer      | Their own profile, attendance, leave, payslips and loans               |
+
+¹ Local only. On Vercel the platform admin is created only if `SEED_SUPERADMIN_PASSWORD` (12+ characters) is set.
 
 On the sign-in page, **Demo as HR** signs in as the HR manager and **Demo as employee** as Tanvir Ahmed, no password needed.
+
+## Companies (multi-tenant)
+
+One deployment serves many companies, each with its own employees, settings, leave types, holidays,
+payroll and files. Every API call is scoped to the signed-in person's **active company**; someone who
+belongs to several companies switches in the user menu.
+
+- **New companies** are created by the platform admin on `/platform` (no self sign-up), with default
+  work rules, leave types and holidays plus a first HR admin who gets a one-time password.
+- **HR is per company**: being HR in one company gives no access to another.
+- **The demo company** is the only one the nightly reset (and every deploy) wipes and reseeds.
+- **Two layers of isolation.** The API scopes every query to the active company, and Postgres
+  row-level security enforces it again: company requests run in a transaction as the restricted
+  `hris_app` role with `app.org_id` set (`withOrgScope` in `src/server/db/index.ts`), and policies
+  (`drizzle/0008_row_level_security.sql`) only let that role see and write that company's rows.
+  **A new company-level table needs a policy too.**
+- `bun run test:isolation` checks that a second company can't read or change the demo company's data
+  through any API call, and that the database itself refuses unfiltered cross-company queries (run
+  `bun run db:fresh` first).
 
 ## What's inside
 

@@ -23,7 +23,7 @@ import {
    nominee,
 } from '@/server/db/schema';
 import { fileUrl } from '@/lib/files';
-import { assertCanAccess, assertHr, assertOwnFile, parseFields } from '../access';
+import { assertCanAccess, assertHr, assertOwnFile, assertSameOrg, inOrg, parseFields } from '../access';
 import { createTRPCRouter, viewerProcedure } from '../trpc';
 
 const id = z.number().int().positive();
@@ -127,8 +127,10 @@ function daysUntilBirthday(dob: string, today = new Date()) {
 
 const like = (s: string) => `%${s.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
 
-export function directoryWhere(f: z.output<typeof directoryInput>) {
+/** Directory filters, always limited to one company. */
+export function directoryWhere(orgId: number, f: z.output<typeof directoryInput>) {
    const where: (SQL | undefined)[] = [
+      eq(employee.organizationId, orgId),
       f.department ? eq(employee.department, f.department) : undefined,
       f.workLocation ? eq(employee.workLocation, f.workLocation) : undefined,
       f.employmentType ? eq(employee.employmentType, f.employmentType) : undefined,
@@ -151,7 +153,7 @@ export const employeeRouter = createTRPCRouter({
 
    /** Everything the profile page header and single-record sections need. */
    profile: viewerProcedure.input(z.object({ id })).query(async ({ ctx, input }) => {
-      assertCanAccess(ctx.viewer, input.id);
+      await assertCanAccess(ctx.viewer, input.id);
       const manager = alias(employee, 'manager');
       const [row] = await db
          .select({
@@ -165,7 +167,7 @@ export const employeeRouter = createTRPCRouter({
          })
          .from(employee)
          .leftJoin(manager, eq(manager.id, employee.managerId))
-         .where(eq(employee.id, input.id))
+         .where(and(eq(employee.id, input.id), inOrg(ctx.viewer)))
          .limit(1);
       if (!row) throw new TRPCError({ code: 'NOT_FOUND', message: 'Employee not found' });
       const addresses = await db
@@ -195,7 +197,7 @@ export const employeeRouter = createTRPCRouter({
          }),
       )
       .mutation(async ({ ctx, input }) => {
-         assertCanAccess(ctx.viewer, input.id);
+         await assertCanAccess(ctx.viewer, input.id);
          if (input.group === 'job') assertHr(ctx.viewer, 'Only HR can change job details.');
          const data = parseFields(GROUPS[input.group], input.data);
          if (input.group === 'job') {
@@ -204,6 +206,7 @@ export const employeeRouter = createTRPCRouter({
                .from(employee)
                .where(
                   and(
+                     inOrg(ctx.viewer),
                      eq(employee.employeeCode, data.employeeCode as string),
                      sql`${employee.id} <> ${input.id}`,
                   ),
@@ -212,7 +215,10 @@ export const employeeRouter = createTRPCRouter({
             if (clash)
                throw new TRPCError({ code: 'CONFLICT', message: 'Another employee already has that ID.' });
          }
-         await db.update(employee).set(data).where(eq(employee.id, input.id));
+         await db
+            .update(employee)
+            .set(data)
+            .where(and(eq(employee.id, input.id), inOrg(ctx.viewer)));
          return { ok: true };
       }),
 
@@ -224,7 +230,13 @@ export const employeeRouter = createTRPCRouter({
          if (input.managerId === input.id) {
             throw new TRPCError({ code: 'BAD_REQUEST', message: 'Someone can’t report to themselves.' });
          }
-         await db.update(employee).set({ managerId: input.managerId }).where(eq(employee.id, input.id));
+         await assertSameOrg(ctx.viewer, input.id);
+         // The manager must work for the same company.
+         if (input.managerId !== null) await assertSameOrg(ctx.viewer, input.managerId);
+         await db
+            .update(employee)
+            .set({ managerId: input.managerId })
+            .where(and(eq(employee.id, input.id), inOrg(ctx.viewer)));
          return { ok: true };
       }),
 
@@ -233,7 +245,7 @@ export const employeeRouter = createTRPCRouter({
          z.object({ id, kind: z.enum(['present', 'permanent']), data: z.record(z.string(), z.unknown()) }),
       )
       .mutation(async ({ ctx, input }) => {
-         assertCanAccess(ctx.viewer, input.id);
+         await assertCanAccess(ctx.viewer, input.id);
          const data = parseFields(ADDRESS_FIELDS, input.data) as typeof employeeAddress.$inferInsert;
          await db
             .insert(employeeAddress)
@@ -245,12 +257,12 @@ export const employeeRouter = createTRPCRouter({
    setPhoto: viewerProcedure
       .input(z.object({ id, file: uploadedFile.nullable() }))
       .mutation(async ({ ctx, input }) => {
-         assertCanAccess(ctx.viewer, input.id);
+         await assertCanAccess(ctx.viewer, input.id);
          assertOwnFile(input.id, input.file?.key);
          await db
             .update(employee)
             .set({ photoKey: input.file?.key ?? null })
-            .where(eq(employee.id, input.id));
+            .where(and(eq(employee.id, input.id), inOrg(ctx.viewer)));
          return { photoUrl: photoUrlOf(input.file?.key ?? null) };
       }),
 
@@ -263,7 +275,7 @@ export const employeeRouter = createTRPCRouter({
          department: employee.department,
          employeeCode: employee.employeeCode,
       }[input.sort];
-      const where = directoryWhere(input);
+      const where = directoryWhere(ctx.viewer.orgId, input);
       const [rows, [total]] = await Promise.all([
          db
             .select({
@@ -296,12 +308,12 @@ export const employeeRouter = createTRPCRouter({
       return db
          .select({ id: employee.id, name: fullName, designation: employee.designation })
          .from(employee)
-         .where(eq(employee.status, 'active'))
+         .where(and(inOrg(ctx.viewer), eq(employee.status, 'active')))
          .orderBy(fullName);
    }),
 
    /** Everyone active, with who they report to: the client draws the organization tree. */
-   orgChart: viewerProcedure.query(async () => {
+   orgChart: viewerProcedure.query(async ({ ctx }) => {
       const rows = await db
          .select({
             id: employee.id,
@@ -312,7 +324,7 @@ export const employeeRouter = createTRPCRouter({
             photoKey: employee.photoKey,
          })
          .from(employee)
-         .where(sql`${employee.status} <> 'resigned'`)
+         .where(and(inOrg(ctx.viewer), sql`${employee.status} <> 'resigned'`))
          .orderBy(fullName);
       return rows.map(withPhoto);
    }),
@@ -332,13 +344,18 @@ export const employeeRouter = createTRPCRouter({
          const [clash] = await db
             .select({ id: employee.id })
             .from(employee)
-            .where(eq(employee.employeeCode, job.employeeCode))
+            .where(and(inOrg(ctx.viewer), eq(employee.employeeCode, job.employeeCode)))
             .limit(1);
          if (clash)
             throw new TRPCError({ code: 'CONFLICT', message: 'Another employee already has that ID.' });
          const [row] = await db
             .insert(employee)
-            .values({ ...job, firstName: input.firstName, lastName: input.lastName })
+            .values({
+               ...job,
+               organizationId: ctx.viewer.orgId,
+               firstName: input.firstName,
+               lastName: input.lastName,
+            })
             .returning({ id: employee.id });
          return row!;
       }),
@@ -348,7 +365,8 @@ export const employeeRouter = createTRPCRouter({
       assertHr(ctx.viewer);
       const [row] = await db
          .select({ n: sql<number>`coalesce(max(substring(${employee.employeeCode} from '\\d+')::int), 0)` })
-         .from(employee);
+         .from(employee)
+         .where(inOrg(ctx.viewer));
       return `EMP-${String((row?.n ?? 0) + 1).padStart(4, '0')}`;
    }),
 
@@ -356,7 +374,11 @@ export const employeeRouter = createTRPCRouter({
    myOverview: viewerProcedure.query(async ({ ctx }) => {
       const meId = ctx.viewer.employeeId;
       if (!meId) return null;
-      const [me] = await db.select().from(employee).where(eq(employee.id, meId)).limit(1);
+      const [me] = await db
+         .select()
+         .from(employee)
+         .where(and(eq(employee.id, meId), inOrg(ctx.viewer)))
+         .limit(1);
       if (!me) return null;
       const [check, manager, team] = await Promise.all([
          completeness(me),
@@ -371,7 +393,7 @@ export const employeeRouter = createTRPCRouter({
                     photoKey: employee.photoKey,
                  })
                  .from(employee)
-                 .where(eq(employee.id, me.managerId))
+                 .where(and(eq(employee.id, me.managerId), inOrg(ctx.viewer)))
                  .limit(1)
             : Promise.resolve([]),
          db
@@ -386,6 +408,7 @@ export const employeeRouter = createTRPCRouter({
             .from(employee)
             .where(
                and(
+                  inOrg(ctx.viewer),
                   me.managerId
                      ? eq(employee.managerId, me.managerId)
                      : eq(employee.department, me.department),
@@ -414,17 +437,21 @@ export const employeeRouter = createTRPCRouter({
       assertHr(ctx.viewer);
       const year = new Date().getFullYear();
       const [statusRows, byDepartment, byType, recent, birthdays] = await Promise.all([
-         db.select({ status: employee.status, n: count() }).from(employee).groupBy(employee.status),
+         db
+            .select({ status: employee.status, n: count() })
+            .from(employee)
+            .where(inOrg(ctx.viewer))
+            .groupBy(employee.status),
          db
             .select({ department: employee.department, n: count() })
             .from(employee)
-            .where(eq(employee.status, 'active'))
+            .where(and(inOrg(ctx.viewer), eq(employee.status, 'active')))
             .groupBy(employee.department)
             .orderBy(desc(count())),
          db
             .select({ type: employee.employmentType, n: count() })
             .from(employee)
-            .where(eq(employee.status, 'active'))
+            .where(and(inOrg(ctx.viewer), eq(employee.status, 'active')))
             .groupBy(employee.employmentType),
          db
             .select({
@@ -436,6 +463,7 @@ export const employeeRouter = createTRPCRouter({
                photoKey: employee.photoKey,
             })
             .from(employee)
+            .where(inOrg(ctx.viewer))
             .orderBy(desc(employee.joiningDate))
             .limit(6),
          db
@@ -447,14 +475,20 @@ export const employeeRouter = createTRPCRouter({
                photoKey: employee.photoKey,
             })
             .from(employee)
-            .where(and(eq(employee.status, 'active'), sql`${employee.dateOfBirth} is not null`)),
+            .where(
+               and(
+                  inOrg(ctx.viewer),
+                  eq(employee.status, 'active'),
+                  sql`${employee.dateOfBirth} is not null`,
+               ),
+            ),
       ]);
       const status = Object.fromEntries(statusRows.map((r) => [r.status, r.n]));
       const joinedThisYear = (
          await db
             .select({ n: count() })
             .from(employee)
-            .where(sql`extract(year from ${employee.joiningDate}) = ${year}`)
+            .where(and(inOrg(ctx.viewer), sql`extract(year from ${employee.joiningDate}) = ${year}`))
       )[0]?.n;
       return {
          year,

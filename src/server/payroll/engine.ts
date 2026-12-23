@@ -6,7 +6,9 @@ import { db } from '@/server/db';
 import {
    employee,
    loanRepayment,
+   member,
    orgSetting,
+   organization,
    type PayLine,
    payrollRun,
    payslip,
@@ -39,7 +41,8 @@ export const DEFAULT_PAYROLL: PayrollSettings = {
    loanInterestPercent: 0,
 };
 
-export async function loadPayrollSettings(): Promise<PayrollSettings> {
+/** A company's payroll rules (defaults until HR saves its own). */
+export async function loadPayrollSettings(orgId: number): Promise<PayrollSettings> {
    const [row] = await db
       .select({
          latesPerDay: orgSetting.payrollLatesPerDay,
@@ -52,25 +55,32 @@ export async function loadPayrollSettings(): Promise<PayrollSettings> {
          loanInterestPercent: orgSetting.loanInterestPercent,
       })
       .from(orgSetting)
-      .where(eq(orgSetting.id, 1))
+      .where(eq(orgSetting.organizationId, orgId))
       .limit(1);
    return row ?? DEFAULT_PAYROLL;
 }
 
-/** Each employee's salary in force at `date` (the latest row that started on or before it). */
-export async function salariesOn(date: string, employeeIds?: number[]) {
-   const rows = await db
-      .select()
-      .from(salaryStructure)
-      .where(
-         and(
-            lte(salaryStructure.effectiveFrom, date),
-            employeeIds
-               ? inArray(salaryStructure.employeeId, employeeIds.length ? employeeIds : [-1])
-               : undefined,
-         ),
-      )
-      .orderBy(desc(salaryStructure.effectiveFrom));
+/**
+ * Each employee's salary in force at `date` (the latest row that started on or before it), for one
+ * company's employees only.
+ */
+export async function salariesOn(orgId: number, date: string, employeeIds?: number[]) {
+   const rows = (
+      await db
+         .select({ salary: salaryStructure })
+         .from(salaryStructure)
+         .innerJoin(employee, eq(employee.id, salaryStructure.employeeId))
+         .where(
+            and(
+               eq(employee.organizationId, orgId),
+               lte(salaryStructure.effectiveFrom, date),
+               employeeIds
+                  ? inArray(salaryStructure.employeeId, employeeIds.length ? employeeIds : [-1])
+                  : undefined,
+            ),
+         )
+         .orderBy(desc(salaryStructure.effectiveFrom))
+   ).map((r) => r.salary);
    const current = new Map<number, (typeof rows)[number]>();
    for (const r of rows) if (!current.has(r.employeeId)) current.set(r.employeeId, r);
    return current;
@@ -88,8 +98,8 @@ const sum = (lines: PayLine[]) => lines.reduce((n, l) => n + l.amount, 0);
 const days = (n: number) => `${Number.isInteger(n) ? n : n.toFixed(1)} day${n === 1 ? '' : 's'}`;
 
 /** Months that have ended in the company's time zone can be finalized. */
-export async function monthIsOver(month: string) {
-   const rules = await loadRules();
+export async function monthIsOver(orgId: number, month: string) {
+   const rules = await loadRules(orgId);
    return monthRange(month).end < localDate(new Date(), rules.timezone);
 }
 
@@ -97,15 +107,15 @@ export async function monthIsOver(month: string) {
  * Calculates every payslip for a month from the salary in force at month end and the same
  * attendance / leave numbers as the monthly report. Pure: writes nothing.
  */
-export async function calculateMonth(month: string) {
+export async function calculateMonth(orgId: number, month: string) {
    const { start, end } = monthRange(month);
    const [settings, report, salaries, rules, holidays, loansDue] = await Promise.all([
-      loadPayrollSettings(),
-      monthlyReport({ month }),
-      salariesOn(end),
-      loadRules(),
-      loadHolidays(start, end),
-      installmentsDue(month),
+      loadPayrollSettings(orgId),
+      monthlyReport({ orgId, month }),
+      salariesOn(orgId, end),
+      loadRules(orgId),
+      loadHolidays(orgId, start, end),
+      installmentsDue(orgId, month),
    ]);
    const calendarDays = Number(end.slice(8));
    const monthWorkingDays = [...eachDate(start, end)].filter((d) => isWorkDay(d, rules, holidays.set)).length;
@@ -222,21 +232,26 @@ export function totals(s: {
  * Creates or recalculates the month's draft. HR's adjustments (bonus, extra deduction, note) are
  * kept; people who no longer qualify (no salary, left) are dropped. Finalized months are locked.
  */
-export async function generateRun(month: string) {
-   const rules = await loadRules();
+export async function generateRun(orgId: number, month: string) {
+   const rules = await loadRules(orgId);
    if (monthRange(month).start > localDate(new Date(), rules.timezone)) {
       throw new TRPCError({ code: 'BAD_REQUEST', message: 'That month hasn’t started yet.' });
    }
-   const { slips, missing } = await calculateMonth(month);
+   const { slips, missing } = await calculateMonth(orgId, month);
    return db.transaction(async (tx) => {
-      const [existing] = await tx.select().from(payrollRun).where(eq(payrollRun.month, month)).limit(1);
+      const [existing] = await tx
+         .select()
+         .from(payrollRun)
+         .where(and(eq(payrollRun.organizationId, orgId), eq(payrollRun.month, month)))
+         .limit(1);
       if (existing?.status === 'finalized') {
          throw new TRPCError({
             code: 'BAD_REQUEST',
             message: 'This payroll is finalized and can’t be changed.',
          });
       }
-      const run = existing ?? (await tx.insert(payrollRun).values({ month }).returning())[0]!;
+      const run =
+         existing ?? (await tx.insert(payrollRun).values({ organizationId: orgId, month }).returning())[0]!;
       const kept = new Map(
          (
             await tx
@@ -271,8 +286,8 @@ export async function generateRun(month: string) {
  * Locks a draft and records its loan instalments as repaid. Returns the employees on it and any
  * loans that are now fully repaid, so the caller can tell them.
  */
-export async function finalizeRun(month: string, byEmployeeId: number | null) {
-   if (!(await monthIsOver(month))) {
+export async function finalizeRun(orgId: number, month: string, byEmployeeId: number | null) {
+   if (!(await monthIsOver(orgId, month))) {
       throw new TRPCError({
          code: 'BAD_REQUEST',
          message: 'A payroll can be finalized once the month is over.',
@@ -282,7 +297,13 @@ export async function finalizeRun(month: string, byEmployeeId: number | null) {
       const [run] = await tx
          .update(payrollRun)
          .set({ status: 'finalized', finalizedAt: new Date(), finalizedById: byEmployeeId })
-         .where(and(eq(payrollRun.month, month), eq(payrollRun.status, 'draft')))
+         .where(
+            and(
+               eq(payrollRun.organizationId, orgId),
+               eq(payrollRun.month, month),
+               eq(payrollRun.status, 'draft'),
+            ),
+         )
          .returning();
       if (!run)
          throw new TRPCError({ code: 'BAD_REQUEST', message: 'There is no draft payroll for that month.' });
@@ -313,7 +334,7 @@ export async function finalizeRun(month: string, byEmployeeId: number | null) {
          // The draft must match each loan's current terms: a repayment, a plan change or another
          // finalized month since it was calculated would otherwise take the wrong amount.
          const dueNow = new Map(
-            [...(await installmentsDue(month, tx)).values()].flat().map((d) => [d.loanId, d.amount]),
+            [...(await installmentsDue(orgId, month, tx)).values()].flat().map((d) => [d.loanId, d.amount]),
          );
          for (const loanId of loanIds) {
             const taking = repayments.filter((r) => r.loanId === loanId).reduce((n, r) => n + r.amount, 0);
@@ -334,23 +355,45 @@ export async function finalizeRun(month: string, byEmployeeId: number | null) {
 
 /**
  * Demo company: the first time payroll is opened, last month's payroll is generated and finalized
- * so there are payslips to look at. Does nothing once any payroll exists, or outside demo mode.
+ * so there are payslips to look at. Only for the DEMO company (never a real one), and only while it
+ * has no payroll yet.
  */
-export async function ensureDemoPayroll() {
+export async function ensureDemoPayroll(orgId: number) {
    if (!demoEnabled()) return;
-   const [any] = await db.select({ id: payrollRun.id }).from(payrollRun).limit(1);
+   const [org] = await db
+      .select({ isDemo: organization.isDemo })
+      .from(organization)
+      .where(eq(organization.id, orgId))
+      .limit(1);
+   if (!org?.isDemo) return;
+   const [any] = await db
+      .select({ id: payrollRun.id })
+      .from(payrollRun)
+      .where(eq(payrollRun.organizationId, orgId))
+      .limit(1);
    if (any) return;
-   const [hasSalaries] = await db.select({ id: salaryStructure.id }).from(salaryStructure).limit(1);
+   const [hasSalaries] = await db
+      .select({ id: salaryStructure.id })
+      .from(salaryStructure)
+      .innerJoin(employee, eq(employee.id, salaryStructure.employeeId))
+      .where(eq(employee.organizationId, orgId))
+      .limit(1);
    if (!hasSalaries) return;
-   const rules = await loadRules();
+   const rules = await loadRules(orgId);
    const lastMonth = addDays(`${localDate(new Date(), rules.timezone).slice(0, 7)}-01`, -1).slice(0, 7);
    try {
-      await generateRun(lastMonth);
+      await generateRun(orgId, lastMonth);
+      // Finalized "by" the company's HR (their employee record in this company).
       const [hr] = await db
          .select({ id: employee.id })
-         .from(employee)
-         .where(eq(employee.employeeCode, 'EMP-0001'));
-      await finalizeRun(lastMonth, hr?.id ?? null);
+         .from(member)
+         .innerJoin(
+            employee,
+            and(eq(employee.userId, member.userId), eq(employee.organizationId, member.organizationId)),
+         )
+         .where(and(eq(member.organizationId, orgId), eq(member.role, 'hr')))
+         .limit(1);
+      await finalizeRun(orgId, lastMonth, hr?.id ?? null);
    } catch (err) {
       // Two first visits at once: the other one created it.
       console.warn('[payroll] demo payroll skipped:', err instanceof Error ? err.message : err);
