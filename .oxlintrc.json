@@ -1,0 +1,54 @@
+{
+   "$schema": "./node_modules/oxlint/configuration_schema.json",
+   "plugins": ["typescript", "react", "nextjs", "import", "unicorn", "jsx-a11y", "react-perf"],
+   "categories": {
+      "correctness": "error",
+      "suspicious": "warn"
+   },
+   "env": {
+      "browser": true,
+      "node": true,
+      "es2024": true
+   },
+   "settings": {
+      "react": {
+         "version": "19.3"
+      },
+      "next": {
+         "rootDir": "."
+      }
+   },
+   "rules": {
+      "react/react-in-jsx-scope": "off",
+      "react-perf/jsx-no-new-object-as-prop": "off",
+      "react-perf/jsx-no-new-array-as-prop": "off",
+      "react-perf/jsx-no-new-function-as-prop": "off",
+      "react-perf/jsx-no-jsx-as-prop": "off",
+      "typescript/no-explicit-any": "error",
+      "typescript/ban-ts-comment": "error",
+      "react/rules-of-hooks": "error",
+      "react/exhaustive-deps": "warn",
+      "import/no-unassigned-import": "off",
+      "no-underscore-dangle": "off",
+      "import/no-named-as-default-member": "off",
+      "react/incompatible-library": "off",
+      "no-unused-vars": [
+         "error",
+         {
+            "ignoreRestSiblings": true,
+            "argsIgnorePattern": "^_"
+         }
+      ]
+   },
+   "ignorePatterns": ["drizzle/**", ".pglite/**", ".scratch/**", ".next/**", "next-env.d.ts"],
+   "overrides": [
+      {
+         "files": ["src/components/ui/**"],
+         "rules": {
+            "jsx-a11y/anchor-has-content": "off",
+            "jsx-a11y/label-has-associated-control": "off",
+            "jsx-a11y/prefer-tag-over-role": "off"
+         }
+      }
+   ]
+}

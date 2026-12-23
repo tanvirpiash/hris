@@ -1,0 +1,4 @@
+# GitHub Linguist: keep the language bar about the source code.
+# Generated files are excluded from stats and collapsed in diffs.
+drizzle/** linguist-generated=true
+bun.lock linguist-generated=true

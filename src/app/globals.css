@@ -1,0 +1,218 @@
+@import 'tailwindcss';
+@import 'tw-animate-css';
+
+/* Class-based dark mode: `<html class="dark">` (set by ThemeProvider before paint; light by default). */
+@custom-variant dark (&:where(.dark, .dark *));
+
+/*
+ * Design tokens: "People first".
+ * A warm HR product: off-white surfaces, aubergine ink, a plum-indigo primary, and two friendly
+ * accents (rose coral, apricot) for avatars, highlights and charts. Generous radii, soft depth.
+ * Components use only the semantic utilities below (bg-card, text-muted-foreground, bg-primary, ...).
+ */
+:root {
+   color-scheme: light;
+   --radius: 0.875rem;
+
+   --background: #faf7f5;
+   --foreground: #221a2b;
+   --card: #ffffff;
+   --card-foreground: #221a2b;
+   --popover: #ffffff;
+   --popover-foreground: #221a2b;
+
+   --primary: #5b3fa8; /* plum indigo */
+   --primary-foreground: #ffffff;
+   --secondary: #f3eef8;
+   --secondary-foreground: #2e2244;
+   --muted: #f4f0ee;
+   --muted-foreground: #6f6577;
+   --accent: #f1ebfb; /* lavender wash */
+   --accent-foreground: #3f2a7a;
+
+   --border: #ebe4df;
+   --input: #e0d8d2;
+   --ring: #7c5cd6;
+
+   --brand-accent: #e0758a; /* rose coral */
+   --highlight: #f2a65a; /* apricot */
+   --destructive: #d23a4b;
+   --success: #1f8a5b;
+   --warning: #c27803;
+   --info: #3b6fd8;
+
+   /* Top navigation bar */
+   --nav: #ffffff;
+   --nav-foreground: #221a2b;
+   --nav-muted-foreground: #6f6577;
+   --nav-border: #ebe4df;
+
+   --chart-1: #5b3fa8;
+   --chart-2: #e0758a;
+   --chart-3: #f2a65a;
+   --chart-4: #2a9d8f;
+   --chart-5: #3b6fd8;
+
+   --shadow-soft: 0 1px 2px rgb(34 26 43 / 0.04), 0 8px 24px -12px rgb(34 26 43 / 0.12);
+}
+
+.dark {
+   color-scheme: dark;
+
+   --background: #141017;
+   --foreground: #f1ecf4;
+   --card: #1b1620;
+   --card-foreground: #f1ecf4;
+   --popover: #211b27;
+   --popover-foreground: #f1ecf4;
+
+   --primary: #b9a2f2;
+   --primary-foreground: #1b1230;
+   --secondary: #241d2c;
+   --secondary-foreground: #f1ecf4;
+   --muted: #211b27;
+   --muted-foreground: #a598ae;
+   --accent: #2a2238;
+   --accent-foreground: #ddd0fb;
+
+   --border: #2c2533;
+   --input: #3a3143;
+   --ring: #b9a2f2;
+
+   --brand-accent: #f08fa1;
+   --highlight: #f5b97a;
+   --destructive: #f06a78;
+   --success: #4cc38a;
+   --warning: #e9a23b;
+   --info: #79a5f2;
+
+   --nav: #1b1620;
+   --nav-foreground: #f1ecf4;
+   --nav-muted-foreground: #a598ae;
+   --nav-border: #2c2533;
+
+   --chart-1: #b9a2f2;
+   --chart-2: #f08fa1;
+   --chart-3: #f5b97a;
+   --chart-4: #4fc3b3;
+   --chart-5: #79a5f2;
+
+   --shadow-soft: 0 1px 2px rgb(0 0 0 / 0.3), 0 8px 24px -12px rgb(0 0 0 / 0.5);
+}
+
+@theme inline {
+   --font-sans:
+      var(--font-jakarta), ui-sans-serif, system-ui, sans-serif, 'Apple Color Emoji', 'Segoe UI Emoji',
+      'Segoe UI Symbol', 'Noto Color Emoji';
+   --font-display: var(--font-jakarta), ui-sans-serif, system-ui, sans-serif;
+   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace;
+
+   --color-background: var(--background);
+   --color-foreground: var(--foreground);
+   --color-card: var(--card);
+   --color-card-foreground: var(--card-foreground);
+   --color-popover: var(--popover);
+   --color-popover-foreground: var(--popover-foreground);
+   --color-primary: var(--primary);
+   --color-primary-foreground: var(--primary-foreground);
+   --color-secondary: var(--secondary);
+   --color-secondary-foreground: var(--secondary-foreground);
+   --color-muted: var(--muted);
+   --color-muted-foreground: var(--muted-foreground);
+   --color-accent: var(--accent);
+   --color-accent-foreground: var(--accent-foreground);
+   --color-border: var(--border);
+   --color-input: var(--input);
+   --color-ring: var(--ring);
+   --color-brand-accent: var(--brand-accent);
+   --color-highlight: var(--highlight);
+   --color-destructive: var(--destructive);
+   --color-success: var(--success);
+   --color-warning: var(--warning);
+   --color-info: var(--info);
+   --color-nav: var(--nav);
+   --color-nav-foreground: var(--nav-foreground);
+   --color-nav-muted-foreground: var(--nav-muted-foreground);
+   --color-nav-border: var(--nav-border);
+   --color-chart-1: var(--chart-1);
+   --color-chart-2: var(--chart-2);
+   --color-chart-3: var(--chart-3);
+   --color-chart-4: var(--chart-4);
+   --color-chart-5: var(--chart-5);
+
+   --radius-sm: calc(var(--radius) - 6px);
+   --radius-md: calc(var(--radius) - 3px);
+   --radius-lg: var(--radius);
+   --radius-xl: calc(var(--radius) + 4px);
+   --radius-2xl: calc(var(--radius) + 10px);
+
+   --shadow-soft: var(--shadow-soft);
+}
+
+@layer base {
+   * {
+      @apply border-border outline-ring/50;
+   }
+   body {
+      @apply bg-background text-foreground;
+   }
+   h1,
+   h2,
+   h3 {
+      font-family: var(--font-display);
+      letter-spacing: -0.02em;
+   }
+   ::selection {
+      background: color-mix(in oklch, var(--primary) 22%, transparent);
+   }
+   button:not(:disabled),
+   [role='button']:not(:disabled) {
+      cursor: pointer;
+   }
+}
+
+/* Small label above a value or title. */
+@utility eyebrow {
+   font-size: 0.75rem;
+   line-height: 1rem;
+   font-weight: 600;
+   color: var(--muted-foreground);
+}
+
+/* Soft wash behind the app: a faint lavender / apricot glow at the top. */
+@utility app-wash {
+   background-image:
+      radial-gradient(
+         60rem 22rem at 10% -6rem,
+         color-mix(in oklch, var(--primary) 9%, transparent),
+         transparent
+      ),
+      radial-gradient(
+         40rem 18rem at 95% -4rem,
+         color-mix(in oklch, var(--highlight) 12%, transparent),
+         transparent
+      );
+}
+
+/* Thin, theme-aware scrollbars */
+* {
+   scrollbar-width: thin;
+   scrollbar-color: color-mix(in oklch, var(--muted-foreground) 35%, transparent) transparent;
+}
+
+/* TanStack Charts read their palette and tooltip styling from these variables. */
+.ts-chart-host {
+   color: var(--muted-foreground);
+   --ts-chart-1: var(--chart-1);
+   --ts-chart-2: var(--chart-2);
+   --ts-chart-3: var(--chart-3);
+   --ts-chart-4: var(--chart-4);
+   --ts-chart-5: var(--chart-5);
+   --ts-chart-6: var(--brand-accent);
+   --ts-chart-tooltip-background: var(--popover);
+   --ts-chart-tooltip-color: var(--popover-foreground);
+   --ts-chart-tooltip-border: 1px solid var(--border);
+   --ts-chart-tooltip-border-radius: var(--radius);
+   --ts-chart-tooltip-shadow: var(--shadow-soft);
+   --ts-chart-tooltip-font: 500 0.75rem/1.4 var(--font-jakarta), ui-sans-serif, system-ui, sans-serif;
+}
