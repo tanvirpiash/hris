@@ -27,6 +27,7 @@ import {
    EMPLOYEE_STATUSES,
    EMPLOYMENT_TYPES,
    GENDERS,
+   LEAVE_STATUSES,
    MARITAL_STATUSES,
    NOMINEE_RELATIONS,
    RELIGIONS,
@@ -310,4 +311,103 @@ export const document = pgTable(
       ...timestamps,
    },
    (t) => [index('document_employee_idx').on(t.employeeId)],
+);
+
+// ---------------------------------------------------------------------------------------------
+// Attendance, leave and holidays
+// ---------------------------------------------------------------------------------------------
+
+export const leaveStatusEnum = pgEnum('leave_status', values(LEAVE_STATUSES));
+
+/** Company rules HR can change (single row, id = 1). Times are local to `timezone`. */
+export const orgSetting = pgTable('org_setting', {
+   id: smallint().primaryKey(),
+   /** Working days, 0 = Sunday … 6 = Saturday. */
+   workDays: smallint().array().notNull(),
+   /** Office hours, "HH:MM". */
+   officeStart: text().notNull(),
+   officeEnd: text().notNull(),
+   /** Minutes after officeStart before a check-in counts as late. */
+   graceMinutes: smallint().notNull(),
+   /** Hours worked that make a full day. */
+   fullDayHours: real().notNull(),
+   timezone: text().notNull().default('Asia/Dhaka'),
+   ...timestamps,
+});
+
+export const leaveType = pgTable(
+   'leave_type',
+   {
+      id: serial().primaryKey(),
+      code: text().notNull(),
+      name: text().notNull(),
+      /** Days per calendar year; null = no limit (e.g. unpaid). */
+      yearlyAllowance: smallint(),
+      /** Only employees of this gender can take it (maternity / paternity). */
+      onlyFor: genderEnum(),
+      paid: boolean().notNull().default(true),
+      /** Display colour (CSS colour). */
+      color: text().notNull(),
+      active: boolean().notNull().default(true),
+      sortOrder: smallint().notNull().default(0),
+      ...timestamps,
+   },
+   (t) => [uniqueIndex('leave_type_code_idx').on(t.code)],
+);
+
+export const holiday = pgTable(
+   'holiday',
+   {
+      id: serial().primaryKey(),
+      date: date({ mode: 'string' }).notNull(),
+      name: text().notNull(),
+      ...timestamps,
+   },
+   (t) => [uniqueIndex('holiday_date_idx').on(t.date)],
+);
+
+/** One row per employee per local working date. */
+export const attendance = pgTable(
+   'attendance',
+   {
+      id: serial().primaryKey(),
+      employeeId: owner(),
+      /** Local date of the check-in. */
+      date: date({ mode: 'string' }).notNull(),
+      checkIn: timestamp({ withTimezone: true }).notNull(),
+      checkOut: timestamp({ withTimezone: true }),
+      ...timestamps,
+   },
+   (t) => [
+      uniqueIndex('attendance_employee_date_idx').on(t.employeeId, t.date),
+      index('attendance_date_idx').on(t.date),
+   ],
+);
+
+export const leaveRequest = pgTable(
+   'leave_request',
+   {
+      id: serial().primaryKey(),
+      employeeId: owner(),
+      leaveTypeId: integer()
+         .notNull()
+         .references(() => leaveType.id),
+      startDate: date({ mode: 'string' }).notNull(),
+      endDate: date({ mode: 'string' }).notNull(),
+      /** A single half day (start = end). */
+      halfDay: boolean().notNull().default(false),
+      /** Working days the request covers (weekends and holidays excluded). */
+      days: real().notNull(),
+      reason: text().notNull(),
+      status: leaveStatusEnum().notNull().default('pending'),
+      decidedById: integer().references(() => employee.id, { onDelete: 'set null' }),
+      decidedAt: timestamp({ withTimezone: true }),
+      decisionNote: text(),
+      ...timestamps,
+   },
+   (t) => [
+      index('leave_employee_status_idx').on(t.employeeId, t.status),
+      index('leave_dates_idx').on(t.startDate, t.endDate),
+      index('leave_status_idx').on(t.status),
+   ],
 );

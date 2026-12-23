@@ -300,6 +300,23 @@ export const employeeRouter = createTRPCRouter({
          .orderBy(fullName);
    }),
 
+   /** Everyone active, with who they report to: the client draws the organization tree. */
+   orgChart: viewerProcedure.query(async () => {
+      const rows = await db
+         .select({
+            id: employee.id,
+            name: fullName,
+            designation: employee.designation,
+            department: employee.department,
+            managerId: employee.managerId,
+            photoKey: employee.photoKey,
+         })
+         .from(employee)
+         .where(sql`${employee.status} <> 'resigned'`)
+         .orderBy(fullName);
+      return rows.map(withPhoto);
+   }),
+
    /** HR: add an employee (job details + name); they fill in the rest of their profile. */
    create: viewerProcedure
       .input(

@@ -7,6 +7,7 @@
 import { hashPassword } from 'better-auth/crypto';
 import { count, eq } from 'drizzle-orm';
 import { seedCompany } from '../demo-data/company';
+import { seedWorkforce } from '../demo-data/workforce';
 import { closeDb, db } from './index';
 import * as s from './schema';
 
@@ -69,8 +70,11 @@ export async function seed({ quiet = false } = {}) {
       process.env.SEED_USER_PASSWORD ?? 'password123',
       'user',
    );
+   const work = await seedWorkforce(db, company);
    if (!quiet) {
-      console.log(`✅ Seeded ${company.employees} employees in ${Date.now() - started} ms`);
+      console.log(
+         `✅ Seeded ${company.employees} employees, ${work.attendance} check-ins, ${work.leaveRequests} leave requests, ${work.holidays} holidays in ${Date.now() - started} ms`,
+      );
       console.log('   admin / admin12345 (HR) · employee / password123');
    }
    return true;

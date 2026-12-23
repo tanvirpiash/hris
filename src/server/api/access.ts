@@ -44,3 +44,28 @@ export function assertOwnFile(employeeId: number, key: string | null | undefined
       throw new TRPCError({ code: 'BAD_REQUEST', message: 'That file belongs to someone else.' });
    }
 }
+
+/** True when `employeeId` reports directly to the viewer. */
+export async function isManagerOf(viewer: Viewer, employeeId: number) {
+   if (!viewer.employeeId) return false;
+   const [row] = await db
+      .select({ managerId: employee.managerId })
+      .from(employee)
+      .where(eq(employee.id, employeeId))
+      .limit(1);
+   return row?.managerId === viewer.employeeId;
+}
+
+/** Attendance and leave: the person themself, their manager, or HR. */
+export async function assertCanSeeWork(viewer: Viewer, employeeId: number) {
+   if (viewer.isHr || viewer.employeeId === employeeId || (await isManagerOf(viewer, employeeId))) return;
+   throw new TRPCError({ code: 'FORBIDDEN', message: 'You can only see your own or your team’s records.' });
+}
+
+/** The viewer's own employee id, or an error for accounts without a profile. */
+export function ownEmployeeId(viewer: Viewer) {
+   if (!viewer.employeeId) {
+      throw new TRPCError({ code: 'BAD_REQUEST', message: 'This account isn’t linked to an employee.' });
+   }
+   return viewer.employeeId;
+}

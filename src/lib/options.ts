@@ -139,3 +139,20 @@ export const DOCUMENT_TYPES = opts([
    ['contract', 'Contract'],
    ['other', 'Other'],
 ]);
+
+export const LEAVE_STATUSES = opts([
+   ['pending', 'Pending'],
+   ['approved', 'Approved'],
+   ['rejected', 'Rejected'],
+   ['cancelled', 'Cancelled'],
+]);
+/** Day of week, 0 = Sunday (JavaScript's getDay()). */
+export const WEEKDAYS = opts([
+   ['0', 'Sunday'],
+   ['1', 'Monday'],
+   ['2', 'Tuesday'],
+   ['3', 'Wednesday'],
+   ['4', 'Thursday'],
+   ['5', 'Friday'],
+   ['6', 'Saturday'],
+]);

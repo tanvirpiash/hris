@@ -40,7 +40,16 @@ function Brand() {
 }
 
 /** Pill tabs in the top bar (desktop) and along the bottom of it (mobile). */
-function NavTabs({ isHr, className }: { isHr: boolean; className?: string }) {
+function NavTabs({
+   isHr,
+   compact = false,
+   className,
+}: {
+   isHr: boolean;
+   /** Icon-only below `xl`, so every tab fits next to the brand and user menu. */
+   compact?: boolean;
+   className?: string;
+}) {
    const pathname = usePathname();
    return (
       <nav className={cn('flex items-center gap-1', className)} aria-label='Main'>
@@ -52,15 +61,17 @@ function NavTabs({ isHr, className }: { isHr: boolean; className?: string }) {
                   key={item.href}
                   href={item.href}
                   aria-current={active ? 'page' : undefined}
+                  title={compact ? item.label : undefined}
                   className={cn(
-                     'flex h-9 items-center gap-2 rounded-full px-4 text-sm font-medium transition-colors',
+                     'flex h-9 shrink-0 items-center gap-2 rounded-full px-4 text-sm font-medium whitespace-nowrap transition-colors',
+                     compact && 'px-3 xl:px-4',
                      active
                         ? 'bg-primary text-primary-foreground shadow-soft'
                         : 'text-nav-muted-foreground hover:bg-accent hover:text-accent-foreground',
                   )}
                >
                   <Icon className='size-4' />
-                  {item.label}
+                  <span className={cn(compact && 'sr-only xl:not-sr-only')}>{item.label}</span>
                </Link>
             );
          })}
@@ -123,13 +134,13 @@ export function AppShell({ user, children }: { user: ShellUser; children: React.
          <header className='sticky top-0 z-40 shrink-0 border-b border-nav-border bg-nav/90 text-nav-foreground backdrop-blur'>
             <div className='mx-auto flex h-16 max-w-7xl items-center gap-6 px-4 md:px-6'>
                <Brand />
-               <NavTabs isHr={isHr} className='hidden md:flex' />
+               <NavTabs isHr={isHr} compact className='hidden lg:flex' />
                <div className='ml-auto flex items-center gap-2'>
                   <ThemeToggle />
                   <UserMenu user={user} />
                </div>
             </div>
-            <NavTabs isHr={isHr} className='overflow-x-auto px-3 pb-2 md:hidden' />
+            <NavTabs isHr={isHr} className='overflow-x-auto px-3 pb-2 lg:hidden' />
          </header>
          <main className='app-wash min-w-0 flex-1 overflow-y-auto'>
             <div className='mx-auto max-w-7xl p-4 md:p-6 lg:p-8'>{children}</div>

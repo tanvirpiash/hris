@@ -1,0 +1,254 @@
+/**
+ * Demo work rules, leave types, holidays, a year of leave history and 90 days of attendance for
+ * the demo company. Deterministic, synthetic, and safe to run in a plain Bun script (no server-only).
+ */
+import { addDays, eachDate, isWorkDay, leaveDays, localDate } from '../../lib/calendar';
+import type { Db } from '../db';
+import { attendance, employee, holiday, leaveRequest, leaveType, orgSetting } from '../db/schema';
+import { DEFAULT_RULES, plannedDay } from '../workforce/plan';
+
+/** Bangladesh Labour Act-style leave set. */
+const LEAVE_TYPES = [
+   { code: 'casual', name: 'Casual leave', yearlyAllowance: 10, color: '#5B3FA8', sortOrder: 1 },
+   { code: 'sick', name: 'Sick leave', yearlyAllowance: 14, color: '#E0758A', sortOrder: 2 },
+   { code: 'annual', name: 'Annual leave', yearlyAllowance: 18, color: '#2A9D8F', sortOrder: 3 },
+   {
+      code: 'maternity',
+      name: 'Maternity leave',
+      yearlyAllowance: 112,
+      onlyFor: 'female' as const,
+      color: '#F2A65A',
+      sortOrder: 4,
+   },
+   {
+      code: 'paternity',
+      name: 'Paternity leave',
+      yearlyAllowance: 5,
+      onlyFor: 'male' as const,
+      color: '#3B6FD8',
+      sortOrder: 5,
+   },
+   {
+      code: 'unpaid',
+      name: 'Unpaid leave',
+      yearlyAllowance: null,
+      paid: false,
+      color: '#8A8194',
+      sortOrder: 6,
+   },
+];
+
+/**
+ * Public holidays. Fixed-date ones are exact; lunar ones (Eid, Ashura, Durga Puja, …) move every
+ * year, so these dates are approximate and HR can adjust them in Settings.
+ */
+const HOLIDAYS: Record<number, [string, string][]> = {
+   2026: [
+      ['02-21', 'Language Martyrs’ Day'],
+      ['03-20', 'Eid-ul-Fitr'],
+      ['03-21', 'Eid-ul-Fitr'],
+      ['03-22', 'Eid-ul-Fitr'],
+      ['03-26', 'Independence Day'],
+      ['04-14', 'Pohela Boishakh (Bengali New Year)'],
+      ['05-01', 'May Day'],
+      ['05-27', 'Eid-ul-Adha'],
+      ['05-28', 'Eid-ul-Adha'],
+      ['05-29', 'Eid-ul-Adha'],
+      ['06-26', 'Ashura'],
+      ['08-26', 'Eid-e-Miladunnabi'],
+      ['09-04', 'Janmashtami'],
+      ['10-20', 'Durga Puja (Bijoya Dashami)'],
+      ['12-16', 'Victory Day'],
+      ['12-25', 'Christmas Day'],
+   ],
+   2027: [
+      ['02-21', 'Language Martyrs’ Day'],
+      ['03-09', 'Eid-ul-Fitr'],
+      ['03-10', 'Eid-ul-Fitr'],
+      ['03-11', 'Eid-ul-Fitr'],
+      ['03-26', 'Independence Day'],
+      ['04-14', 'Pohela Boishakh (Bengali New Year)'],
+      ['05-01', 'May Day'],
+      ['05-16', 'Eid-ul-Adha'],
+      ['05-17', 'Eid-ul-Adha'],
+      ['05-18', 'Eid-ul-Adha'],
+      ['06-15', 'Ashura'],
+      ['08-15', 'Eid-e-Miladunnabi'],
+      ['08-25', 'Janmashtami'],
+      ['10-09', 'Durga Puja (Bijoya Dashami)'],
+      ['12-16', 'Victory Day'],
+      ['12-25', 'Christmas Day'],
+   ],
+};
+
+const REASONS = {
+   casual: [
+      'Family event',
+      'Personal errand',
+      'Moving house',
+      'Visiting family in my home district',
+      'Bank and land office work',
+   ],
+   sick: ['Fever', 'Doctor’s appointment', 'Dental treatment', 'Recovering from flu', 'Migraine'],
+   annual: [
+      'Family trip to Cox’s Bazar',
+      'Holiday in Sylhet',
+      'Sister’s wedding',
+      'Annual vacation',
+      'Trip to Sajek Valley',
+   ],
+   unpaid: ['Extended family matter'],
+};
+
+function createRandom(seed: number) {
+   let a = seed >>> 0;
+   const next = () => {
+      a = (a + 0x6d2b79f5) >>> 0;
+      let t = a;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296;
+   };
+   return {
+      int: (min: number, max: number) => Math.floor(min + next() * (max - min + 1)),
+      chance: (p: number) => next() < p,
+      pick: <T>(list: readonly T[]) => list[Math.floor(next() * list.length)]!,
+   };
+}
+
+export async function seedWorkforce(
+   db: Db,
+   demoAccounts: { hrEmployeeId: number; staffEmployeeId: number },
+   now = new Date(),
+) {
+   const rules = DEFAULT_RULES;
+   const r = createRandom(20_260_101);
+   const today = localDate(now, rules.timezone);
+   const year = Number(today.slice(0, 4));
+
+   await db
+      .insert(orgSetting)
+      .values({ id: 1, ...rules })
+      .onConflictDoNothing();
+   const types = await db.insert(leaveType).values(LEAVE_TYPES).returning();
+   const typeId = Object.fromEntries(types.map((t) => [t.code, t.id])) as Record<string, number>;
+
+   const holidayRows = [year, year + 1].flatMap((y) =>
+      (HOLIDAYS[y] ?? []).map(([md, name]) => ({ date: `${y}-${md}`, name })),
+   );
+   if (holidayRows.length) await db.insert(holiday).values(holidayRows).onConflictDoNothing();
+   const holidays = new Set(holidayRows.map((h) => h.date));
+
+   const people = await db
+      .select({
+         id: employee.id,
+         joiningDate: employee.joiningDate,
+         managerId: employee.managerId,
+         status: employee.status,
+      })
+      .from(employee);
+
+   // --- Leave: past approved history this year, some rejected, some upcoming pending requests.
+   const requests: (typeof leaveRequest.$inferInsert)[] = [];
+   const taken = new Map<number, string[][]>(); // employeeId → [start, end] ranges
+   const yearStart = `${year}-01-01`;
+   const workDaysBetween = (from: string, to: string) =>
+      [...eachDate(from, to)].filter((d) => isWorkDay(d, rules, holidays));
+   const free = (empId: number, start: string, end: string) =>
+      !(taken.get(empId) ?? []).some(([s, e]) => start <= e! && end >= s!);
+
+   const add = (
+      empId: number,
+      code: keyof typeof REASONS,
+      start: string,
+      length: number,
+      status: 'approved' | 'pending' | 'rejected',
+      deciderId: number | null,
+   ) => {
+      const days = workDaysBetween(start, addDays(start, 40)).slice(0, length);
+      if (days.length < length) return;
+      const end = days.at(-1)!;
+      const first = days[0]!;
+      if (!free(empId, first, end)) return;
+      const halfDay = length === 1 && code === 'casual' && r.chance(0.25);
+      const count = leaveDays(first, end, halfDay, rules, holidays);
+      requests.push({
+         employeeId: empId,
+         leaveTypeId: typeId[code]!,
+         startDate: first,
+         endDate: end,
+         halfDay,
+         days: count,
+         reason: r.pick(REASONS[code]),
+         status,
+         decidedById: status === 'pending' ? null : deciderId,
+         decidedAt: status === 'pending' ? null : new Date(`${first}T04:00:00Z`),
+         decisionNote:
+            status === 'rejected'
+               ? r.pick(['Busy release week, please pick other dates', 'Team already short that week'])
+               : null,
+         createdAt: new Date(`${addDays(first, -r.int(3, 14))}T05:00:00Z`),
+      });
+      taken.set(empId, [...(taken.get(empId) ?? []), [first, end]]);
+   };
+
+   const pastWorkDays = workDaysBetween(yearStart, addDays(today, -1));
+   for (const p of people) {
+      if (p.status === 'resigned') continue;
+      const decider = p.managerId ?? demoAccounts.hrEmployeeId;
+      const eligible = pastWorkDays.filter((d) => d >= p.joiningDate);
+      if (eligible.length < 20) continue;
+      for (let i = r.int(1, 3); i > 0; i--)
+         add(p.id, 'casual', r.pick(eligible), r.int(1, 2), 'approved', decider);
+      for (let i = r.int(0, 2); i > 0; i--)
+         add(p.id, 'sick', r.pick(eligible), r.int(1, 3), 'approved', decider);
+      if (r.chance(0.6)) add(p.id, 'annual', r.pick(eligible), r.int(3, 6), 'approved', decider);
+      if (r.chance(0.12)) add(p.id, 'casual', r.pick(eligible), 1, 'rejected', decider);
+      if (r.chance(0.06)) add(p.id, 'unpaid', r.pick(eligible), r.int(1, 3), 'approved', decider);
+   }
+   // A few people are on leave right now, so the daily view shows it.
+   for (const p of people.filter((x) => x.status === 'active').slice(5, 8)) {
+      add(p.id, 'sick', addDays(today, -1), 3, 'approved', p.managerId ?? demoAccounts.hrEmployeeId);
+   }
+   // Upcoming requests waiting for a decision (HR sees them all; managers see their team's).
+   const upcoming = workDaysBetween(addDays(today, 3), addDays(today, 45));
+   for (const p of people.filter((x) => x.status === 'active' && x.id !== demoAccounts.hrEmployeeId)) {
+      if (r.chance(0.16))
+         add(
+            p.id,
+            r.pick(['casual', 'annual', 'annual'] as const),
+            r.pick(upcoming),
+            r.int(1, 5),
+            'pending',
+            null,
+         );
+   }
+   // The demo employee: some history and one request waiting.
+   add(demoAccounts.staffEmployeeId, 'annual', upcoming[8] ?? upcoming[0]!, 3, 'pending', null);
+   if (requests.length) {
+      for (let i = 0; i < requests.length; i += 500)
+         await db.insert(leaveRequest).values(requests.slice(i, i + 500));
+   }
+
+   // --- Attendance: the last 90 days up to yesterday (today fills in live as the day goes on).
+   const approvedDays = new Map<number, Set<string>>();
+   for (const q of requests) {
+      if (q.status !== 'approved' || q.halfDay) continue;
+      const set = approvedDays.get(q.employeeId!) ?? new Set<string>();
+      for (const d of eachDate(q.startDate!, q.endDate!)) set.add(d);
+      approvedDays.set(q.employeeId!, set);
+   }
+   const rows: (typeof attendance.$inferInsert)[] = [];
+   const days = workDaysBetween(addDays(today, -90), addDays(today, -1));
+   for (const p of people) {
+      if (p.status === 'resigned') continue;
+      for (const d of days) {
+         if (d < p.joiningDate || approvedDays.get(p.id)?.has(d)) continue;
+         const plan = plannedDay(p.id, d, rules);
+         if (plan) rows.push({ employeeId: p.id, date: d, checkIn: plan.checkIn, checkOut: plan.checkOut });
+      }
+   }
+   for (let i = 0; i < rows.length; i += 1000) await db.insert(attendance).values(rows.slice(i, i + 1000));
+
+   return { leaveRequests: requests.length, attendance: rows.length, holidays: holidayRows.length };
+}

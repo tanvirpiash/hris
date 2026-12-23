@@ -1,4 +1,13 @@
-import { Home, type LucideIcon, UserRound, Users } from 'lucide-react';
+import {
+   CalendarCheck,
+   CalendarDays,
+   Home,
+   type LucideIcon,
+   Network,
+   Settings,
+   UserRound,
+   Users,
+} from 'lucide-react';
 
 export type NavItem = {
    href: string;
@@ -13,7 +22,11 @@ export type NavItem = {
 export const NAV_ITEMS: readonly NavItem[] = [
    { href: '/', label: 'Overview', icon: Home },
    { href: '/profile', label: 'My profile', icon: UserRound },
+   { href: '/attendance', label: 'Attendance', icon: CalendarCheck },
+   { href: '/leave', label: 'Leave', icon: CalendarDays },
+   { href: '/org-chart', label: 'Org chart', icon: Network },
    { href: '/employees', label: 'Directory', icon: Users, hrOnly: true },
+   { href: '/settings', label: 'Settings', icon: Settings, hrOnly: true },
 ];
 
 export function isNavItemActive(item: NavItem, pathname: string) {

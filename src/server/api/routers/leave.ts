@@ -1,0 +1,405 @@
+import { TRPCError } from '@trpc/server';
+import { and, asc, count, desc, eq, gte, inArray, lte, ne, or, type SQL, sql } from 'drizzle-orm';
+import { alias } from 'drizzle-orm/pg-core';
+import { z } from 'zod';
+import { leaveDays, localDate } from '@/lib/calendar';
+import { fileUrl } from '@/lib/files';
+import { DEPARTMENTS, LEAVE_STATUSES, values } from '@/lib/options';
+import { db } from '@/server/db';
+import { employee, leaveRequest, leaveType } from '@/server/db/schema';
+import { loadHolidays, loadRules } from '@/server/workforce/data';
+import { assertCanSeeWork, isManagerOf, ownEmployeeId, type Viewer } from '../access';
+import { createTRPCRouter, viewerProcedure } from '../trpc';
+
+const isoDate = z.iso.date();
+const id = z.number().int().positive();
+const fullName = sql<string>`${employee.firstName} || ' ' || ${employee.lastName}`;
+
+/** Days taken (approved) and pending per leave type in a calendar year. */
+async function usage(employeeId: number, year: number) {
+   const rows = await db
+      .select({
+         leaveTypeId: leaveRequest.leaveTypeId,
+         status: leaveRequest.status,
+         days: sql<number>`sum(${leaveRequest.days})::float`,
+      })
+      .from(leaveRequest)
+      .where(
+         and(
+            eq(leaveRequest.employeeId, employeeId),
+            inArray(leaveRequest.status, ['approved', 'pending']),
+            gte(leaveRequest.startDate, `${year}-01-01`),
+            lte(leaveRequest.startDate, `${year}-12-31`),
+         ),
+      )
+      .groupBy(leaveRequest.leaveTypeId, leaveRequest.status);
+   const get = (typeId: number, status: string) =>
+      rows.find((r) => r.leaveTypeId === typeId && r.status === status)?.days ?? 0;
+   return { used: (t: number) => get(t, 'approved'), pending: (t: number) => get(t, 'pending') };
+}
+
+async function balancesOf(employeeId: number, year: number) {
+   const [person] = await db
+      .select({ gender: employee.gender })
+      .from(employee)
+      .where(eq(employee.id, employeeId));
+   const [types, u] = await Promise.all([
+      db.select().from(leaveType).where(eq(leaveType.active, true)).orderBy(asc(leaveType.sortOrder)),
+      usage(employeeId, year),
+   ]);
+   return types
+      .filter((t) => !t.onlyFor || t.onlyFor === person?.gender)
+      .map((t) => {
+         const used = u.used(t.id);
+         const pending = u.pending(t.id);
+         return {
+            id: t.id,
+            code: t.code,
+            name: t.name,
+            color: t.color,
+            paid: t.paid,
+            allowance: t.yearlyAllowance,
+            used,
+            pending,
+            remaining: t.yearlyAllowance === null ? null : Math.max(0, t.yearlyAllowance - used - pending),
+         };
+      });
+}
+
+/** May the viewer decide this request? The requester's manager or HR, never the requester. */
+async function assertCanDecide(viewer: Viewer, requesterId: number) {
+   if (viewer.employeeId === requesterId) {
+      throw new TRPCError({ code: 'FORBIDDEN', message: 'You can’t approve your own leave.' });
+   }
+   if (viewer.isHr || (await isManagerOf(viewer, requesterId))) return;
+   throw new TRPCError({ code: 'FORBIDDEN', message: 'Only their manager or HR can decide this request.' });
+}
+
+const applyInput = z
+   .object({
+      leaveTypeId: id,
+      startDate: isoDate,
+      endDate: isoDate,
+      halfDay: z.boolean().default(false),
+      reason: z.string().trim().min(3, 'Tell your manager why (a few words is enough)').max(500),
+   })
+   .refine((v) => v.endDate >= v.startDate, {
+      message: 'The end date is before the start date',
+      path: ['endDate'],
+   })
+   .refine((v) => !v.halfDay || v.startDate === v.endDate, {
+      message: 'A half day is a single date',
+      path: ['halfDay'],
+   });
+
+/** Validates a leave request for `employeeId` and returns the working days it covers. */
+async function check(employeeId: number, input: z.output<typeof applyInput>) {
+   const rules = await loadRules();
+   const year = Number(input.startDate.slice(0, 4));
+   if (input.endDate.slice(0, 4) !== input.startDate.slice(0, 4)) {
+      throw new TRPCError({
+         code: 'BAD_REQUEST',
+         message: 'Split leave that crosses the new year into two requests.',
+      });
+   }
+   const today = localDate(new Date(), rules.timezone);
+   const earliest = new Date(`${today}T00:00:00Z`);
+   earliest.setUTCDate(earliest.getUTCDate() - 30);
+   if (input.startDate < earliest.toISOString().slice(0, 10)) {
+      throw new TRPCError({ code: 'BAD_REQUEST', message: 'Leave can be backdated by 30 days at most.' });
+   }
+   const [type] = await db.select().from(leaveType).where(eq(leaveType.id, input.leaveTypeId));
+   if (!type || !type.active) throw new TRPCError({ code: 'BAD_REQUEST', message: 'Choose a leave type.' });
+   const [person] = await db
+      .select({ gender: employee.gender })
+      .from(employee)
+      .where(eq(employee.id, employeeId));
+   if (type.onlyFor && type.onlyFor !== person?.gender) {
+      throw new TRPCError({
+         code: 'BAD_REQUEST',
+         message: `${type.name} isn’t available for this employee.`,
+      });
+   }
+   const holidays = await loadHolidays(input.startDate, input.endDate);
+   const days = leaveDays(input.startDate, input.endDate, input.halfDay, rules, holidays.set);
+   if (days === 0) {
+      throw new TRPCError({ code: 'BAD_REQUEST', message: 'Those dates are all weekends or holidays.' });
+   }
+   const [overlap] = await db
+      .select({ id: leaveRequest.id, startDate: leaveRequest.startDate, endDate: leaveRequest.endDate })
+      .from(leaveRequest)
+      .where(
+         and(
+            eq(leaveRequest.employeeId, employeeId),
+            inArray(leaveRequest.status, ['pending', 'approved']),
+            lte(leaveRequest.startDate, input.endDate),
+            gte(leaveRequest.endDate, input.startDate),
+         ),
+      )
+      .limit(1);
+   if (overlap) {
+      throw new TRPCError({
+         code: 'CONFLICT',
+         message: `You already have leave from ${overlap.startDate} to ${overlap.endDate} in that period.`,
+      });
+   }
+   if (type.yearlyAllowance !== null) {
+      const u = await usage(employeeId, year);
+      const remaining = type.yearlyAllowance - u.used(type.id) - u.pending(type.id);
+      if (days > remaining) {
+         throw new TRPCError({
+            code: 'BAD_REQUEST',
+            message: `Only ${Math.max(0, remaining)} ${type.name.toLowerCase()} day${remaining === 1 ? '' : 's'} left this year (this request needs ${days}).`,
+         });
+      }
+   }
+   return { days, type };
+}
+
+const listInput = z.object({
+   /** mine: own requests; approvals: pending requests the viewer can decide; all: HR's company list. */
+   scope: z.enum(['mine', 'approvals', 'all']),
+   employeeId: id.optional(),
+   status: z.enum(values(LEAVE_STATUSES)).optional(),
+   leaveTypeId: id.optional(),
+   department: z.enum(values(DEPARTMENTS)).optional(),
+   from: isoDate.optional(),
+   to: isoDate.optional(),
+   page: z.number().int().min(1).default(1),
+   pageSize: z.number().int().min(5).max(100).default(20),
+});
+
+export const leaveRouter = createTRPCRouter({
+   types: viewerProcedure.query(() =>
+      db.select().from(leaveType).where(eq(leaveType.active, true)).orderBy(asc(leaveType.sortOrder)),
+   ),
+
+   /** Allowance / used / pending / remaining per leave type for a year. */
+   balances: viewerProcedure
+      .input(z.object({ employeeId: id.optional(), year: z.number().int().min(2000).max(2100).optional() }))
+      .query(async ({ ctx, input }) => {
+         const employeeId = input.employeeId ?? ownEmployeeId(ctx.viewer);
+         await assertCanSeeWork(ctx.viewer, employeeId);
+         const rules = await loadRules();
+         const year = input.year ?? Number(localDate(new Date(), rules.timezone).slice(0, 4));
+         return { year, balances: await balancesOf(employeeId, year) };
+      }),
+
+   /** Working days a request would take and what's left afterwards (form preview; never throws). */
+   preview: viewerProcedure
+      .input(
+         z.object({
+            leaveTypeId: id.optional(),
+            startDate: isoDate.optional(),
+            endDate: isoDate.optional(),
+            halfDay: z.boolean().default(false),
+         }),
+      )
+      .query(async ({ ctx, input }) => {
+         const me = ownEmployeeId(ctx.viewer);
+         if (!input.startDate || !input.endDate || input.endDate < input.startDate)
+            return { days: 0, remaining: null };
+         const rules = await loadRules();
+         const holidays = await loadHolidays(input.startDate, input.endDate);
+         const days = leaveDays(input.startDate, input.endDate, input.halfDay, rules, holidays.set);
+         const balance = input.leaveTypeId
+            ? (await balancesOf(me, Number(input.startDate.slice(0, 4)))).find(
+                 (b) => b.id === input.leaveTypeId,
+              )
+            : undefined;
+         return {
+            days,
+            remaining: balance?.remaining ?? null,
+            holidays: [...holidays.byDate.entries()].map(([date, name]) => ({ date, name })),
+         };
+      }),
+
+   request: viewerProcedure.input(applyInput).mutation(async ({ ctx, input }) => {
+      const me = ownEmployeeId(ctx.viewer);
+      const { days } = await check(me, input);
+      const [row] = await db
+         .insert(leaveRequest)
+         .values({ ...input, employeeId: me, days, status: 'pending' })
+         .returning({ id: leaveRequest.id });
+      return { id: row!.id, days };
+   }),
+
+   cancel: viewerProcedure.input(z.object({ id })).mutation(async ({ ctx, input }) => {
+      const me = ownEmployeeId(ctx.viewer);
+      const [row] = await db
+         .update(leaveRequest)
+         .set({ status: 'cancelled' })
+         .where(
+            and(
+               eq(leaveRequest.id, input.id),
+               eq(leaveRequest.employeeId, me),
+               eq(leaveRequest.status, 'pending'),
+            ),
+         )
+         .returning({ id: leaveRequest.id });
+      if (!row)
+         throw new TRPCError({
+            code: 'BAD_REQUEST',
+            message: 'Only your own pending requests can be cancelled.',
+         });
+      return { ok: true };
+   }),
+
+   /** Approve or reject: the requester's manager, or HR (who can also reverse a decision). */
+   decide: viewerProcedure
+      .input(
+         z.object({
+            id,
+            decision: z.enum(['approved', 'rejected']),
+            note: z.string().trim().max(500).optional(),
+         }),
+      )
+      .mutation(async ({ ctx, input }) => {
+         const [req] = await db.select().from(leaveRequest).where(eq(leaveRequest.id, input.id)).limit(1);
+         if (!req) throw new TRPCError({ code: 'NOT_FOUND', message: 'Request not found' });
+         await assertCanDecide(ctx.viewer, req.employeeId);
+         if (req.status === 'cancelled')
+            throw new TRPCError({ code: 'BAD_REQUEST', message: 'This request was cancelled.' });
+         if (req.status !== 'pending' && !ctx.viewer.isHr) {
+            throw new TRPCError({ code: 'BAD_REQUEST', message: 'Already decided. Ask HR to change it.' });
+         }
+         if (input.decision === 'approved' && req.status !== 'approved') {
+            // Re-check at approval time: approved days + this request must fit the allowance.
+            const [type] = await db.select().from(leaveType).where(eq(leaveType.id, req.leaveTypeId));
+            if (type?.yearlyAllowance != null) {
+               const u = await usage(req.employeeId, Number(req.startDate.slice(0, 4)));
+               if (u.used(type.id) + req.days > type.yearlyAllowance) {
+                  throw new TRPCError({
+                     code: 'BAD_REQUEST',
+                     message: `Not enough ${type.name.toLowerCase()} left to approve this.`,
+                  });
+               }
+            }
+         }
+         await db
+            .update(leaveRequest)
+            .set({
+               status: input.decision,
+               decidedById: ctx.viewer.employeeId,
+               decidedAt: new Date(),
+               decisionNote: input.note || null,
+            })
+            .where(eq(leaveRequest.id, input.id));
+         return { ok: true };
+      }),
+
+   /** Leave requests: the viewer's own, the ones waiting for them, or the whole company (HR). */
+   list: viewerProcedure.input(listInput).query(async ({ ctx, input }) => {
+      const requester = alias(employee, 'requester');
+      const decider = alias(employee, 'decider');
+      const where: (SQL | undefined)[] = [];
+      if (input.scope === 'mine') {
+         const employeeId = input.employeeId ?? ownEmployeeId(ctx.viewer);
+         await assertCanSeeWork(ctx.viewer, employeeId);
+         where.push(eq(leaveRequest.employeeId, employeeId));
+      } else if (input.scope === 'approvals') {
+         where.push(eq(leaveRequest.status, 'pending'));
+         where.push(ne(leaveRequest.employeeId, ctx.viewer.employeeId ?? -1));
+         if (!ctx.viewer.isHr) where.push(eq(requester.managerId, ctx.viewer.employeeId ?? -1));
+      } else if (!ctx.viewer.isHr) {
+         throw new TRPCError({ code: 'FORBIDDEN', message: 'The company leave list is for HR.' });
+      }
+      if (input.status && input.scope !== 'approvals') where.push(eq(leaveRequest.status, input.status));
+      if (input.leaveTypeId) where.push(eq(leaveRequest.leaveTypeId, input.leaveTypeId));
+      if (input.department) where.push(eq(requester.department, input.department));
+      if (input.from) where.push(gte(leaveRequest.endDate, input.from));
+      if (input.to) where.push(lte(leaveRequest.startDate, input.to));
+      const filter = and(...where);
+
+      const [rows, [total]] = await Promise.all([
+         db
+            .select({
+               id: leaveRequest.id,
+               employeeId: leaveRequest.employeeId,
+               name: sql<string>`${requester.firstName} || ' ' || ${requester.lastName}`,
+               designation: requester.designation,
+               department: requester.department,
+               photoKey: requester.photoKey,
+               type: { id: leaveType.id, name: leaveType.name, color: leaveType.color },
+               startDate: leaveRequest.startDate,
+               endDate: leaveRequest.endDate,
+               halfDay: leaveRequest.halfDay,
+               days: leaveRequest.days,
+               reason: leaveRequest.reason,
+               status: leaveRequest.status,
+               decidedBy: sql<string | null>`${decider.firstName} || ' ' || ${decider.lastName}`,
+               decidedAt: leaveRequest.decidedAt,
+               decisionNote: leaveRequest.decisionNote,
+               createdAt: leaveRequest.createdAt,
+            })
+            .from(leaveRequest)
+            .innerJoin(requester, eq(requester.id, leaveRequest.employeeId))
+            .innerJoin(leaveType, eq(leaveType.id, leaveRequest.leaveTypeId))
+            .leftJoin(decider, eq(decider.id, leaveRequest.decidedById))
+            .where(filter)
+            .orderBy(
+               input.scope === 'approvals' ? asc(leaveRequest.startDate) : desc(leaveRequest.startDate),
+               desc(leaveRequest.id),
+            )
+            .limit(input.pageSize)
+            .offset((input.page - 1) * input.pageSize),
+         db
+            .select({ n: count() })
+            .from(leaveRequest)
+            .innerJoin(requester, eq(requester.id, leaveRequest.employeeId))
+            .where(filter),
+      ]);
+      return {
+         rows: rows.map((r) => ({ ...r, photoUrl: r.photoKey ? fileUrl(r.photoKey) : null })),
+         total: total?.n ?? 0,
+      };
+   }),
+
+   /** How many requests are waiting for the viewer (nav badge). */
+   pendingCount: viewerProcedure.query(async ({ ctx }) => {
+      const requester = alias(employee, 'requester');
+      const [row] = await db
+         .select({ n: count() })
+         .from(leaveRequest)
+         .innerJoin(requester, eq(requester.id, leaveRequest.employeeId))
+         .where(
+            and(
+               eq(leaveRequest.status, 'pending'),
+               ne(leaveRequest.employeeId, ctx.viewer.employeeId ?? -1),
+               ctx.viewer.isHr ? undefined : eq(requester.managerId, ctx.viewer.employeeId ?? -1),
+            ),
+         );
+      return row?.n ?? 0;
+   }),
+
+   /** Who is away on a date range (team / company leave calendar). */
+   onLeave: viewerProcedure.input(z.object({ from: isoDate, to: isoDate })).query(async ({ ctx, input }) => {
+      return db
+         .select({
+            id: leaveRequest.id,
+            employeeId: leaveRequest.employeeId,
+            name: fullName,
+            startDate: leaveRequest.startDate,
+            endDate: leaveRequest.endDate,
+            halfDay: leaveRequest.halfDay,
+            type: { name: leaveType.name, color: leaveType.color },
+         })
+         .from(leaveRequest)
+         .innerJoin(employee, eq(employee.id, leaveRequest.employeeId))
+         .innerJoin(leaveType, eq(leaveType.id, leaveRequest.leaveTypeId))
+         .where(
+            and(
+               eq(leaveRequest.status, 'approved'),
+               lte(leaveRequest.startDate, input.to),
+               gte(leaveRequest.endDate, input.from),
+               ctx.viewer.isHr
+                  ? undefined
+                  : or(
+                       eq(employee.managerId, ctx.viewer.employeeId ?? -1),
+                       eq(employee.id, ctx.viewer.employeeId ?? -1),
+                    ),
+            ),
+         )
+         .orderBy(asc(leaveRequest.startDate));
+   }),
+});
