@@ -16,7 +16,7 @@ export default async function SignInPage() {
    if (await getSession()) redirect('/');
 
    return (
-      <section className='grid min-h-svh grid-cols-1 bg-background lg:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)]'>
+      <section className='grid min-h-dvh grid-cols-1 bg-background lg:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)]'>
          <div className='relative hidden flex-col justify-between overflow-hidden bg-[linear-gradient(140deg,#5B3FA8_0%,#8a4fa0_55%,#E0758A_100%)] p-12 text-white lg:flex xl:p-16'>
             <div className='flex items-center gap-3'>
                <LogoMark className='size-11' />

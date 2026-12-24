@@ -171,6 +171,14 @@
    }
 }
 
+/* Horizontal pill rows that scroll on narrow screens: keep the swipe, hide the bar. */
+@utility no-scrollbar {
+   scrollbar-width: none;
+   &::-webkit-scrollbar {
+      display: none;
+   }
+}
+
 /* Small label above a value or title. */
 @utility eyebrow {
    font-size: 0.75rem;
@@ -194,10 +202,12 @@
       );
 }
 
-/* Thin, theme-aware scrollbars */
-* {
-   scrollbar-width: thin;
-   scrollbar-color: color-mix(in oklch, var(--muted-foreground) 35%, transparent) transparent;
+/* Thin, theme-aware scrollbars. In the base layer so utilities such as no-scrollbar can override. */
+@layer base {
+   * {
+      scrollbar-width: thin;
+      scrollbar-color: color-mix(in oklch, var(--muted-foreground) 35%, transparent) transparent;
+   }
 }
 
 /* TanStack Charts read their palette and tooltip styling from these variables. */

@@ -14,7 +14,7 @@ export default async function NoCompanyPage() {
    if (viewer.orgId !== null) redirect('/');
    if (viewer.isSuperAdmin) redirect('/platform');
    return (
-      <main className='app-wash flex min-h-screen items-center justify-center p-6'>
+      <main className='app-wash flex min-h-dvh items-center justify-center p-6'>
          <div className='flex max-w-md flex-col items-center gap-4 rounded-2xl bg-card p-8 text-center shadow-soft ring-1 ring-border'>
             <span className='flex size-12 items-center justify-center rounded-xl bg-accent text-accent-foreground'>
                <Building2 className='size-6' />

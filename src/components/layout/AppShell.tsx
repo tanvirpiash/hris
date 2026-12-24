@@ -227,7 +227,7 @@ export function AppShell({
 }) {
    const isHr = user.isHr;
    return (
-      <div className='flex h-screen flex-col overflow-hidden'>
+      <div className='flex h-dvh flex-col overflow-hidden'>
          <header className='sticky top-0 z-40 shrink-0 border-b border-nav-border bg-nav/90 text-nav-foreground backdrop-blur'>
             <div className='mx-auto flex h-16 max-w-7xl items-center gap-4 px-4 md:px-6'>
                <Brand company={company.name} />
@@ -238,7 +238,7 @@ export function AppShell({
                   <UserMenu user={user} company={company} />
                </div>
             </div>
-            <NavTabs isHr={isHr} className='overflow-x-auto px-3 pb-2 lg:hidden' />
+            <NavTabs isHr={isHr} className='no-scrollbar overflow-x-auto px-3 pb-2 lg:hidden' />
          </header>
          <main className='app-wash min-w-0 flex-1 overflow-y-auto'>
             <div className='mx-auto max-w-7xl p-4 md:p-6 lg:p-8'>{children}</div>

@@ -193,7 +193,7 @@ export function PlatformView({ name }: { name: string }) {
    );
 
    return (
-      <div className='app-wash min-h-screen'>
+      <div className='app-wash min-h-dvh'>
          <header className='border-b border-nav-border bg-nav/90 backdrop-blur'>
             <div className='mx-auto flex h-16 max-w-6xl items-center gap-3 px-4 md:px-6'>
                <LogoMark className='size-8' />

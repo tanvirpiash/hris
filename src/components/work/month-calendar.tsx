@@ -21,10 +21,10 @@ const WEEK = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 export function MonthCalendar({ days, timezone, today }: { days: Day[]; timezone: string; today: string }) {
    const lead = days[0] ? weekdayOf(days[0].date) : 0;
    return (
-      <div className='overflow-x-auto'>
-         <div className='grid min-w-[700px] grid-cols-7 gap-1.5'>
+      <div>
+         <div className='grid grid-cols-7 gap-1 sm:gap-1.5'>
             {WEEK.map((w) => (
-               <div key={w} className='px-2 pb-1 text-xs font-semibold text-muted-foreground'>
+               <div key={w} className='px-1 pb-1 text-xs font-semibold text-muted-foreground sm:px-2'>
                   {w}
                </div>
             ))}
@@ -38,7 +38,7 @@ export function MonthCalendar({ days, timezone, today }: { days: Day[]; timezone
                   <div
                      key={d.date}
                      className={cn(
-                        'flex min-h-24 flex-col gap-1 rounded-xl border p-2 text-xs',
+                        'flex min-h-14 min-w-0 flex-col gap-1 rounded-lg border p-1.5 text-xs sm:min-h-24 sm:rounded-xl sm:p-2',
                         meta.cell,
                         isToday && 'ring-2 ring-primary',
                      )}
@@ -58,25 +58,34 @@ export function MonthCalendar({ days, timezone, today }: { days: Day[]; timezone
                         )}
                      </div>
                      {d.holidayName ? (
-                        <span className='line-clamp-2 font-medium text-brand-accent'>{d.holidayName}</span>
+                        <span className='line-clamp-2 hidden font-medium text-brand-accent sm:block'>
+                           {d.holidayName}
+                        </span>
                      ) : d.leave ? (
-                        <span className='line-clamp-2 font-medium' style={{ color: d.leave.color }}>
+                        <span
+                           className='line-clamp-2 hidden font-medium sm:block'
+                           style={{ color: d.leave.color }}
+                        >
                            {d.leave.name}
                            {d.leave.halfDay && ' (½)'}
                         </span>
                      ) : null}
                      {d.checkIn && (
-                        <span className='mt-auto tabular-nums text-muted-foreground'>
+                        <span className='mt-auto text-[0.65rem] tabular-nums text-muted-foreground sm:text-xs'>
                            <span className={cn(d.status === 'late' && 'font-semibold text-warning')}>
                               {timeIn(d.checkIn, timezone)}
                            </span>
-                           {' – '}
-                           {timeIn(d.checkOut, timezone)}
-                           {d.checkOut && <span className='block text-[0.7rem]'>{hoursText(d.hours)}</span>}
+                           <span className='hidden sm:inline'>
+                              {' – '}
+                              {timeIn(d.checkOut, timezone)}
+                           </span>
+                           {d.checkOut && (
+                              <span className='hidden text-[0.7rem] sm:block'>{hoursText(d.hours)}</span>
+                           )}
                         </span>
                      )}
                      {d.status === 'absent' && (
-                        <span className='mt-auto font-medium text-destructive'>Absent</span>
+                        <span className='mt-auto hidden font-medium text-destructive sm:block'>Absent</span>
                      )}
                   </div>
                );

@@ -286,7 +286,7 @@ function ProfileHeader({ profile, basePath }: { profile: Profile; basePath: stri
 function SectionNav({ basePath, active }: { basePath: string; active: string }) {
    return (
       <nav
-         className='flex gap-1.5 overflow-x-auto pb-1 lg:sticky lg:top-0 lg:flex-col lg:overflow-visible'
+         className='no-scrollbar flex gap-1.5 overflow-x-auto pb-1 lg:sticky lg:top-0 lg:flex-col lg:overflow-visible'
          aria-label='Profile sections'
       >
          {SECTIONS.map((s) => {
@@ -318,7 +318,7 @@ function BasicInfo({ profile, basePath, tab }: { profile: Profile; basePath: str
       m.group.mutateAsync({ id: profile.id, group, data });
    return (
       <div className='flex flex-col gap-5'>
-         <div className='flex gap-1 overflow-x-auto rounded-full bg-muted p-1'>
+         <div className='no-scrollbar flex gap-1 overflow-x-auto rounded-full bg-muted p-1'>
             {BASIC_TABS.map((t) => (
                <Link
                   key={t.path}
