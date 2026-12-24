@@ -14,7 +14,7 @@ import { Tabs as TabsPrimitive } from '@base-ui/react/tabs';
 import { cn, type WithStringClassName } from '@/lib/utils';
 
 function Tabs({ className, ...props }: WithStringClassName<TabsPrimitive.Root.Props>) {
-   return <TabsPrimitive.Root data-slot='tabs' className={cn(className)} {...props} />;
+   return <TabsPrimitive.Root data-slot='tabs' className={cn('min-w-0 max-w-full', className)} {...props} />;
 }
 
 function TabsList({ className, ...props }: WithStringClassName<TabsPrimitive.List.Props>) {
